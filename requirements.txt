@@ -1,0 +1,12 @@
+# 依赖锁定版本
+pydantic>=2.5
+pydantic-settings>=2.1
+psycopg[binary]>=3.1
+pgvector>=0.2
+structlog>=23.0
+python-dotenv>=1.0
+pytest>=7.4
+pytest-asyncio>=0.23
+httpx>=0.25
+fastapi>=0.110
+uvicorn>=0.27

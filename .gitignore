@@ -1,0 +1,15 @@
+# 忽略 .env / .venv / __pycache__
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.env
+.env.*
+!.env.example
+*.log
+logs/
+data/*.db
+*.sqlite3
+.vscode/
+.idea/

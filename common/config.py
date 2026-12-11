@@ -1,0 +1,140 @@
+"""步骤 1：全局配置。
+
+读取顺序：环境变量 > .env 文件 > 类内默认值。
+真实密钥只放 .env（已 gitignore），仓库里只有 .env.example。
+
+用法：
+    from common.config import get_settings
+    settings = get_settings()
+    settings.postgres.dsn
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
+from typing import Dict, Tuple
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# 项目根目录（本文件 = 根目录/common/config.py）
+ROOT_DIR = Path(__file__).resolve().parent.parent
+
+
+def _load_dotenv(path: Path) -> None:
+    """极简 .env 解析：不覆盖已存在的真实环境变量，容错无 python-dotenv。"""
+    if not path.exists():
+        return
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip().strip('"').strip("'")
+        os.environ.setdefault(key, value)
+
+
+_load_dotenv(ROOT_DIR / ".env")
+
+
+class PostgresSettings(BaseSettings):
+    """PostgreSQL 连接配置。env_prefix 避免和其它组件撞名。"""
+
+    model_config = SettingsConfigDict(env_prefix="POSTGRES_", extra="ignore")
+
+    host: str = "127.0.0.1"
+    port: int = 5432
+    db: str = "LandscapeAgent"
+    user: str = "postgres"
+    password: str = ""
+    # 向量表 / 集合名
+    collection: str = "landscape_specs"
+
+    @property
+    def dsn(self) -> str:
+        return (
+            f"postgresql+psycopg://{self.user}:{self.password}"
+            f"@{self.host}:{self.port}/{self.db}"
+        )
+
+    @property
+    def psycopg_dsn(self) -> str:
+        """psycopg 原生 DSN（vector_store 直连用）。"""
+        return (
+            f"host={self.host} port={self.port} dbname={self.db} "
+            f"user={self.user} password={self.password}"
+        )
+
+    def masked(self) -> str:
+        """日志安全输出：密码打码。"""
+        return (
+            f"postgresql://{self.user}:***@{self.host}:{self.port}/{self.db}"
+        )
+
+
+class RetrievalSettings(BaseSettings):
+    """检索与检测阈值：评测时可调，不写死在代码里。"""
+
+    model_config = SettingsConfigDict(env_prefix="RETRIEVAL_", extra="ignore")
+
+    top_k: int = 5
+    # 低于该相似度视为「库里没有」，宁可承认不知道也不硬凑
+    min_score: float = 0.35
+    # 混合检索权重：向量 + 关键词（BM25 近似）
+    vector_weight: float = 0.7
+    keyword_weight: float = 0.3
+
+
+class AppSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_", extra="ignore")
+
+    env: str = "dev"
+    log_level: str = "INFO"
+    # 规范 PDF / 切片缓存目录
+    specs_dir: Path = ROOT_DIR / "data" / "specs"
+    # 意图路由（步骤 5 用，先占位）
+    router_model: str = "gpt-4o-mini"
+    clarify_max_round: int = 3
+
+
+@dataclass(frozen=True)
+class Settings:
+    app: AppSettings = field(default_factory=AppSettings)
+    postgres: PostgresSettings = field(default_factory=PostgresSettings)
+    retrieval: RetrievalSettings = field(default_factory=RetrievalSettings)
+
+    def summary(self) -> Dict[str, str]:
+        return {
+            "env": self.app.env,
+            "db": self.postgres.masked(),
+            "collection": self.postgres.collection,
+            "top_k": str(self.retrieval.top_k),
+            "min_score": str(self.retrieval.min_score),
+        }
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()
+
+
+# ---------------------------------------------------------------- 行业槽位
+# 槽位 = 一次合规检查必须凑齐的输入。路由层问、检测层校验，共用同一份定义。
+LANDSCAPE_SLOTS: Tuple[str, ...] = (
+    "project_type",   # 项目类型：居住区 / 公园 / 道路 / 商业
+    "city",           # 所在城市（决定地方标准）
+    "green_area",     # 绿地面积 m²
+    "total_area",     # 用地总面积 m²
+    "green_rate",     # 绿地率（可由 green_area/total_area 算出）
+)
+
+# 槽位 -> 反问话术。反问必须具体到「缺哪个、为什么要」，不能只说"信息不足"。
+SLOT_QUESTIONS: Dict[str, str] = {
+    "project_type": "这个项目属于哪一类（居住区／公园／道路绿地／商业办公）？不同类别适用的绿地率下限不一样。",
+    "city": "项目在哪个城市？地方标准可能比国标更严。",
+    "green_area": "绿地面积是多少平方米？",
+    "total_area": "用地总面积是多少平方米？有它和绿地面积就能核算绿地率。",
+    "green_rate": "设计绿地率是多少（%）？",
+}
