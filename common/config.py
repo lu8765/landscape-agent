@@ -52,6 +52,13 @@ class PostgresSettings(BaseSettings):
     # 向量表 / 集合名
     collection: str = "landscape_specs"
 
+    vector_backend: str = "local"
+
+    @property
+    def use_pgvector(self) -> bool:
+        """是否走 pgvector；False 时用本地降级后端。"""
+        return self.vector_backend.lower() == "pgvector"
+
     @property
     def dsn(self) -> str:
         return (
@@ -110,6 +117,7 @@ class Settings:
             "env": self.app.env,
             "db": self.postgres.masked(),
             "collection": self.postgres.collection,
+            "vector_backend": self.postgres.vector_backend,
             "top_k": str(self.retrieval.top_k),
             "min_score": str(self.retrieval.min_score),
         }
