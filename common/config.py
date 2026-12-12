@@ -1,4 +1,4 @@
-"""步骤 1：全局配置。
+﻿"""步骤 1：全局配置。
 
 读取顺序：环境变量 > .env 文件 > 类内默认值。
 真实密钥只放 .env（已 gitignore），仓库里只有 .env.example。
@@ -23,8 +23,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
 
-def _load_dotenv(path: Path) -> None:
-    """极简 .env 解析：不覆盖已存在的真实环境变量，容错无 python-dotenv。"""
+def _load_dotenv(path: Path,override: bool = True) -> None:
+    """极简 .env 解析：默认覆盖，确保 .env 是当前进程唯一事实源。"""
     if not path.exists():
         return
     for raw in path.read_text(encoding="utf-8-sig").splitlines():
@@ -33,7 +33,8 @@ def _load_dotenv(path: Path) -> None:
             continue
         key, _, value = line.partition("=")
         key, value = key.strip(), value.strip().strip('"').strip("'")
-        os.environ.setdefault(key, value)
+        if override or key not in os.environ:  # ← 关键
+            os.environ[key] = value
 
 
 _load_dotenv(ROOT_DIR / ".env")

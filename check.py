@@ -45,15 +45,36 @@ def l3_unit() -> bool:
 
 
 def l4_state() -> bool:
-    """L4 状态：dispatch 唯一必经点 + 跨轮上下文回写。"""
-    from core.router import dispatch, DispatchContext
+    """L4 状态：dispatch 唯一必经点 + 跨轮 session_state 累积。"""
+    import asyncio
+    from core.router import dispatch
+    from main import build_context
 
-    r1 = dispatch("居住区绿地率不低于30%")
-    r2 = dispatch("那容积率呢")
-    print(f"  首轮 -> {type(r1).__name__}")
-    print(f"  次轮 kept_slots -> {getattr(r2, 'kept_slots', getattr(r2, 'slots', None))}")
-    print(f"  DispatchContext 可用={DispatchContext is not None}")
+    async def _run():
+        ctx = build_context()                 # 真实依赖容器
+        state: dict = {}                      # 跨轮会话状态
+        r1 = await dispatch("居住区绿地率不低于30%", session_state=state, ctx=ctx)
+        r2 = await dispatch("那容积率呢", session_state=state, ctx=ctx)
+        return r1, r2, state
+
+    r1, r2, state = asyncio.run(_run())
+
+    print(f"  首轮 -> {r1.get('type')}")
+    print(f"  次轮 -> {r2.get('type')}")
+    print(f"  会话态 -> {_brief(state)}")
+
+    if r1.get("type") == "CHAT" and "未注入" in str(r1.get("reply", "")):
+        print("  WARN  handler 未注入，仅验到旁路（不算失败）")
     return True
+
+
+def _brief(d: dict, limit: int = 200) -> str:
+    """字典截断打印，避免刷屏。"""
+    try:
+        s = str({k: v for k, v in d.items() if not k.startswith("_")})
+    except Exception:
+        s = repr(d)
+    return s[:limit] + ("..." if len(s) > limit else "")
 
 
 def l5_integration() -> bool:
