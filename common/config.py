@@ -93,6 +93,30 @@ class RetrievalSettings(BaseSettings):
     vector_weight: float = 0.7
     keyword_weight: float = 0.3
 
+class GeoSettings(BaseSettings):
+    """地名词表：从 env 读，避免硬编码在代码里。"""
+
+    model_config = SettingsConfigDict(env_prefix="GEO_", extra="ignore")
+
+    # 城市白名单，逗号分隔；缺省只留本项目的主战场
+    cities: str = "上海,北京,天津,南京,无锡,徐州,常州,苏州,南通,连云港,淮安,盐城,扬州,镇江,泰州,宿迁,昆山,江阴,常熟,张家港,太仓"
+    # 省级单位
+    provinces: str = "江苏,浙江,安徽,山东,福建,广东"
+    # 带行政后缀但非地名的业务词，防误匹配
+    stopwords: str = "居住,住宅,小区,公园,绿地,绿化,用地,商业,广场,道路,园区,项目,建设,规划,标准,规范,随机,分区,地区,城区,市区,本区,该区,范围"
+
+    @property
+    def city_set(self) -> set[str]:
+        return {x.strip() for x in self.cities.split(",") if x.strip()}
+
+    @property
+    def province_set(self) -> set[str]:
+        return {x.strip() for x in self.provinces.split(",") if x.strip()}
+
+    @property
+    def stopword_set(self) -> set[str]:
+        return {x.strip() for x in self.stopwords.split(",") if x.strip()}
+
 
 class AppSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="APP_", extra="ignore")
@@ -111,6 +135,7 @@ class Settings:
     app: AppSettings = field(default_factory=AppSettings)
     postgres: PostgresSettings = field(default_factory=PostgresSettings)
     retrieval: RetrievalSettings = field(default_factory=RetrievalSettings)
+    geo: GeoSettings = field(default_factory=GeoSettings)
 
     def summary(self) -> Dict[str, str]:
         return {

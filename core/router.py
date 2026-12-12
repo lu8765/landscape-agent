@@ -78,10 +78,25 @@ RE_CHAT = re.compile(r"^(你好|您好|hi|hello|在吗|谢谢|辛苦了|拜拜|�
 
 # 槽位抽取：从一句话里把能确定的信息先捞出来（规则版 NER，步骤 5 换 LLM）
 RE_PROJECT_TYPE = re.compile(r"(居住区|住宅|小区|公园|道路绿地|道路|商业办公|商业|广场)")
-RE_CITY = re.compile(r"([\u4e00-\u9fa5]{2,4}(?:市|区|县))")
+RE_CITY_SUFFIX = re.compile(r"([\u4e00-\u9fa5]{2,6}?)\s*(?:市|地区)")
+RE_PROVINCE = re.compile(r"([\u4e00-\u9fa5]{2,6}?)\s*(?:省|自治区)")
 RE_AREA = re.compile(r"(绿地面积|绿化面积)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*(㎡|平方米|m2|平米)?")
 RE_TOTAL = re.compile(r"(用地面积|总面积|用地总面积)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*(㎡|平方米|m2|平米)?")
 RE_RATE = re.compile(r"(绿地率|绿化率)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*%?")
+
+def _match_city(text: str) -> str | None:
+    """候选 + 词表验真；查不到返回 None，绝不臆造地名。"""
+    geo = get_settings().geo
+    stop = geo.stopword_set
+
+    m = RE_CITY_SUFFIX.search(text)
+    if m and (name := m.group(1)) not in stop and name in geo.city_set:
+        return f"{name}市"
+
+    m = RE_PROVINCE.search(text)
+    if m and (name := m.group(1)) not in stop and name in geo.province_set:
+        return f"{name}省"
+    return None
 
 
 def extract_slots(text: str) -> Dict[str, str]:
@@ -89,23 +104,23 @@ def extract_slots(text: str) -> Dict[str, str]:
     m = RE_PROJECT_TYPE.search(text)
     if m:
         slots["project_type"] = m.group(1)
-    m = RE_CITY.search(text)
-    if m:
-        slots["city"] = m.group(1) + "市"
+
+    city = _match_city(text)
+    if city:
+        slots["city"] = city
+
     m = RE_AREA.search(text)
     if m:
         slots["green_area"] = m.group(2)
+
     m = RE_TOTAL.search(text)
     if m:
         slots["total_area"] = m.group(2)
+
     m = RE_RATE.search(text)
     if m:
         slots["green_rate"] = m.group(2)
-    m = RE_CITY.search(text)
-    if m:
-        c = m.group(1)
-        if not any(bad in c for bad in ("绿地", "面积", "用地", "居住", "率")):
-            slots["city"] = c
+
     if re.search(r"(旧区改建|改造|更新|改建)", text):
         slots["is_rebuild"] = "是"
     return slots
