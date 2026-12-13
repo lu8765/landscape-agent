@@ -8,7 +8,7 @@
     settings = get_settings()
     settings.postgres.dsn
 """
-from __future__ import annotations
+#from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
@@ -89,10 +89,14 @@ class RetrievalSettings(BaseSettings):
 
     top_k: int = 5
     # 低于该相似度视为「库里没有」，宁可承认不知道也不硬凑
-    min_score: float = 0.35
+    rerank_min_score: float = 0.35
     # 混合检索权重：向量 + 关键词（BM25 近似）
     vector_weight: float = 0.7
     keyword_weight: float = 0.3
+    # 低于此分打 retrieval_weak
+    rerank_min_score: float = 0.40
+
+
 
 class GeoSettings(BaseSettings):
     """地名词表：从 env 读，避免硬编码在代码里。"""
@@ -130,6 +134,26 @@ class AppSettings(BaseSettings):
     router_model: str = "gpt-4o-mini"
     clarify_max_round: int = 3
 
+class EmbeddingSettings(BaseSettings):
+    """百炼 text-embedding-v4。独立读取 EMBEDDING_*，缺省回退 DASHSCOPE_*。"""
+    model_config = SettingsConfigDict(env_prefix="EMBEDDING_", extra="ignore")
+    provider: str = "bailian"
+    api_key: str = Field(default="", alias="DASHSCOPE_API_KEY")
+    base_url: str = Field(default="", alias="DASHSCOPE_BASE_URL")
+    model: str = "text-embedding-v4"
+    dim: int = 1024
+    batch_size: int = 10
+
+class RerankSettings(BaseSettings):
+    """百炼 qwen3-rerank。独立读取 RERANK_*，缺省回退 DASHSCOPE_*。"""
+    model_config = SettingsConfigDict(env_prefix="RERANK_", extra="ignore")
+    enabled: bool = True
+    provider: str = "bailian"
+    api_key: str = Field(default="", alias="DASHSCOPE_API_KEY")
+    base_url: str = Field(default="", alias="RERANK_BASE_URL")
+    model: str = "qwen3-rerank"
+    top_n: int = 5
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -137,6 +161,8 @@ class Settings:
     postgres: PostgresSettings = field(default_factory=PostgresSettings)
     retrieval: RetrievalSettings = field(default_factory=RetrievalSettings)
     geo: GeoSettings = field(default_factory=GeoSettings)
+    embedding: EmbeddingSettings = field(default_factory=EmbeddingSettings)
+    rerank: RerankSettings = field(default_factory=RerankSettings)
 
     def summary(self) -> Dict[str, str]:
         return {
@@ -145,7 +171,7 @@ class Settings:
             "collection": self.postgres.collection,
             "vector_backend": self.postgres.vector_backend,
             "top_k": str(self.retrieval.top_k),
-            "min_score": str(self.retrieval.min_score),
+            "rerank_min_score": str(self.retrieval.rerank_min_score),
         }
 
 

@@ -21,7 +21,7 @@ def test_clause_number_query_ranks_first(store):
 
 def test_threshold_rejects_when_nothing_relevant(store):
     """库里没有的内容必须返回空，不能硬凑（拒答）。"""
-    store.cfg.retrieval.min_score = 0.99
+    store.cfg.retrieval.rerank_min_score = 0.99
     assert store.search_with_threshold("火星基地大气压强标准") == []
 
 

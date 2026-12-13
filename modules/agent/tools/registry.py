@@ -11,7 +11,10 @@
 from __future__ import annotations
 
 import time
+
 from typing import Any, Awaitable, Callable, Dict, List, Optional
+
+
 
 from common.exceptions import ToolGateError
 from common.logger import warning
@@ -20,6 +23,8 @@ from common.types import ToolCall
 from .base import BaseTool, ToolResult
 from .calculator import TOOL as CALC
 from .spec_search import TOOL as SPEC_SEARCH
+
+
 
 # ---------------------------------------------------------------- 登记
 
@@ -72,17 +77,23 @@ class ToolRegistry:
         return name in self.tools
 
     # ---- 调用
-    async def call(self, name: str, args: Dict[str, Any], ctx: Any = None) -> Dict[str, Any]:
-        """返回工具 data；失败抛异常（含工具内部错误），由 service 决定转 CLARIFY 还是重试。"""
+    async def call(self, name: str, args: dict, ctx=None) -> ToolResult:
         if name not in self.tools:
             raise KeyError(f"工具未登记：{name}")
+
         tool = self.tools[name]
         t0 = time.perf_counter()
         result = await tool.run(args, ctx)
-        call = ToolCall(tool=name, args=dict(args), ok=result.ok,
-                        error=result.error,
-                        latency_ms=round((time.perf_counter() - t0) * 1000, 2))
+
+        call = ToolCall(
+            tool=name,
+            args=dict(args),
+            ok=result.ok,
+            error=result.error,
+            latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+        )
         self.calls.append(call)
+
         if self.tracer:
             try:
                 maybe = self.tracer(call)
@@ -90,9 +101,11 @@ class ToolRegistry:
                     await maybe
             except Exception as exc:
                 warning("tracer_failed", error=str(exc))
+
         if not result.ok:
             raise RuntimeError(f"工具 {name} 执行失败：{result.error}")
-        return result.data
+
+        return result  # ✅ 永远返回 ToolResult，不 return result.data
 
     async def call_safe(self, name: str, args: Dict[str, Any],
                         ctx: Any = None) -> ToolResult:

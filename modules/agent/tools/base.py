@@ -65,18 +65,14 @@ class BaseTool(ABC):
                 detail="请补齐后重试",
             )
 
-    async def run(self, args: Dict[str, Any], ctx: Any = None) -> ToolResult:
-        t0 = time.perf_counter()
+    async def run(self, args, ctx) -> "ToolResult":
         try:
-            self.validate(args)
-            data = await self._run(args, ctx)
-            return ToolResult(ok=True, data=data or {},
-                              latency_ms=round((time.perf_counter() - t0) * 1000, 2))
-        except ContractError:
-            raise
+            res = await self._run(args, ctx)
+            if isinstance(res, ToolResult):
+                return res                      # 已经是，不再包
+            return ToolResult(ok=True, data=res)
         except Exception as exc:
-            return ToolResult(ok=False, error=f"{type(exc).__name__}: {exc}",
-                              latency_ms=round((time.perf_counter() - t0) * 1000, 2))
+            return ToolResult(ok=False, error=f"{type(exc).__name__}: {exc}")
 
     @abstractmethod
     async def _run(self, args: Dict[str, Any], ctx: Any) -> Dict[str, Any]:

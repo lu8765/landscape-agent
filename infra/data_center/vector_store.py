@@ -13,7 +13,7 @@
    这是合规场景与 ChatGPT 式问答的根本区别。
 """
 from __future__ import annotations
-
+import re as _re
 import json
 import math
 import re
@@ -26,60 +26,11 @@ from common.types import SpecHit
 
 from .spec_loader import Chunk, load_dir, build_sample_corpus
 
+from infra.data_center.embeddings import Embeddings
+
+from infra.data_center.rerank import Reranker
+
 # ---------------------------------------------------------------- 嵌入
-
-
-class Embeddings:
-    """嵌入接口。优先 OpenAI 兼容 API；没有 key 时用确定性哈希向量兜底。
-
-    哈希向量当然不语义 —— 它的唯一使命是让 pipeline 在没有网络和 key 的
-    机器上也能端到端跑通并被测试。真实评测必须配 EMBEDDING_API_KEY。
-    """
-
-    def __init__(self, dim: int = 256) -> None:
-        import os
-        self.dim = dim
-        self.api_key = os.getenv("EMBEDDING_API_KEY", "").strip()
-        self.base_url = os.getenv("EMBEDDING_BASE_URL",
-                                  "https://api.openai.com/v1").rstrip("/")
-        self.model = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
-        self._client = None
-        if self.api_key:
-            try:
-                from openai import OpenAI
-                self._client = OpenAI(api_key=self.api_key, base_url=self.base_url)
-            except ImportError:
-                warning("openai_sdk_missing", hint="pip install openai")
-
-    @property
-    def real(self) -> bool:
-        return self._client is not None
-
-    def embed(self, texts: Sequence[str]) -> List[List[float]]:
-        if self._client is not None:
-            try:
-                resp = self._client.embeddings.create(model=self.model, input=list(texts))
-                return [d.embedding for d in resp.data]
-            except Exception as exc:
-                warning("embedding_api_failed", error=str(exc),
-                        hint="降级到本地哈希向量")
-        return [self._hash_vec(t) for t in texts]
-
-    def _hash_vec(self, text: str) -> List[float]:
-        import hashlib
-        vec = [0.0] * self.dim
-        tokens = re.findall(r"[\u4e00-\u9fa5]{1,3}|[a-z0-9]+", text.lower())
-        for tok in tokens:
-            h = hashlib.md5(tok.encode("utf-8")).digest()
-            idx = int.from_bytes(h[:2], "big") % self.dim
-            sign = 1.0 if h[2] % 2 == 0 else -1.0
-            vec[idx] += sign
-        # 中文按字切太碎，补一个整串签名，保证不同文本向量不等
-        h = hashlib.sha256(text.encode("utf-8")).digest()
-        for i in range(8):
-            vec[(int.from_bytes(h[i * 2:i * 2 + 2], "big")) % self.dim] += 0.5
-        return _normalize(vec)
-
 
 def _normalize(v: Sequence[float]) -> List[float]:
     n = math.sqrt(sum(x * x for x in v))
@@ -227,7 +178,9 @@ class LocalVectorStore:
 
 
 # ---------------------------------------------------------------- pgvector 后端
-
+def _to_vec_literal(vec) -> str:
+    """list[float] → pgvector 字面量 '[0.1,0.2,...]'（psycopg3 不自动转）"""
+    return "[" + ",".join(f"{float(v):.8f}" for v in vec) + "]"
 
 class PgVectorStore:
     """PostgreSQL + pgvector 后端（项目主路径，步骤 3 的建库目标）。
@@ -268,7 +221,7 @@ class PgVectorStore:
                     standard   text NOT NULL DEFAULT '',
                     chapter    text NOT NULL DEFAULT '',
                     page       integer,
-                    embedding  vector(256) NOT NULL,
+                    embedding  vector(1024) NOT NULL,
                     created_at timestamptz NOT NULL DEFAULT now()
                 )
                 """
@@ -292,30 +245,41 @@ class PgVectorStore:
                     """,
                     (c.doc_id, self.collection, c.clause_id, c.title, c.content,
                      c.source, c.standard, c.chapter, c.page,
-                     "[" + ",".join(str(x) for x in v) + "]"),
+                     _to_vec_literal(v)),
                 )
                 added += cur.rowcount
         return added
 
     def search(self, qvec: Sequence[float], top_k: int) -> List[Tuple[int, float]]:
-        lit = "[" + ",".join(str(x) for x in qvec) + "]::vector"
+        lit = _to_vec_literal(qvec)          # 只生成 '[0.1,0.2,...]'
         with self.conn.cursor() as cur:
             cur.execute(
-                f"""
-                SELECT doc_id, 1 - (embedding <=> {lit}) AS sim
+                """
+                SELECT doc_id, 1 - (embedding <=> %s::vector) AS sim
                 FROM landscape_spec_chunks
                 WHERE collection = %s
-                ORDER BY embedding <=> {lit}
+                ORDER BY embedding <=> %s::vector
                 LIMIT %s
                 """,
-                (self.collection, top_k),
+                (lit, self.collection, lit, int(top_k)),
             )
             rows = cur.fetchall()
-        ids = [d["doc_id"] if isinstance(d, dict) else d[0] for d in self.docs_ref()]
+
+        # doc_id → 下标映射，避免每次线性 index()
+        id2idx = {}
+        for i, d in enumerate(self.docs_ref()):
+            did = d.get("doc_id") if isinstance(d, dict) else None
+            if did is None and isinstance(d, dict):
+                did = d.get("id")
+            if did is not None:
+                id2idx[str(did)] = i
+
         out: List[Tuple[int, float]] = []
-        for doc_id, sim in rows:
-            if doc_id in ids:
-                out.append((ids.index(doc_id), float(sim)))
+        for row in rows:
+            doc_id, sim = row[0], row[1]
+            idx = id2idx.get(str(doc_id))
+            if idx is not None:
+                out.append((idx, float(sim)))
         return out
 
     def docs_ref(self) -> List[Dict[str, object]]:
@@ -385,7 +349,7 @@ class VectorStore:
     # ---- 属性
     @property
     def size(self) -> int:
-        return (self._pg.size if self._pg else self._local.size)
+        return self._pg.size if self._pg else self._local.size
 
     def _docs(self) -> List[Dict[str, object]]:
         return self._pg.all_docs() if self._pg else self._local.all_docs()
@@ -425,6 +389,20 @@ class VectorStore:
         docs = self._docs()
         if not docs:
             return []
+        # 条号精确短路：纯条号不做语义检索，避免 rerank 打分虚低
+        q = (query or "").strip()
+        if _re.fullmatch(r"\d+(?:\.\d+){1,3}", q):
+            for d in docs:
+                if str(d.get("clause_id", "")) == q:
+                    return [SpecHit(
+                        clause_id=str(d["clause_id"]),
+                        title=str(d.get("title", "")),
+                        content=str(d.get("content")),
+                        source=str(d["source"]),
+                        score=1.0,
+                        page=d.get("page"),
+                        kind="exact",
+                    )]
 
         # 1) 向量分
         qvec = self.embedder.embed([query])[0]
@@ -448,7 +426,7 @@ class VectorStore:
         w = self.cfg.retrieval
         fused: List[Tuple[float, int]] = []
         for i, d in enumerate(docs):
-            if where and any(d.get(k2) != v for k2, v in where.items()):
+            if where and any(d.get(fk) != fv for fk, fv in where.items()):
                 continue
             score = (w.vector_weight * vec_norm[i]
                      + w.keyword_weight * kw_norm[i]
@@ -458,10 +436,12 @@ class VectorStore:
             fused.append((score, i))
         fused.sort(reverse=True)
 
-        hits: List[SpecHit] = []
-        for score, i in fused[:k]:
+        # 4) 精排：候选池取 k*4，rerank 后截回 k；无 Key / 调用失败自动退回融合排序
+        candidate_n = max(k * 4, 20)
+        candidates: List[SpecHit] = []
+        for score, i in fused[:candidate_n]:
             d = docs[i]
-            hits.append(SpecHit(
+            candidates.append(SpecHit(
                 clause_id=str(d["clause_id"]),
                 title=str(d.get("title", "")),
                 content=str(d["content"]),
@@ -470,15 +450,55 @@ class VectorStore:
                 page=d.get("page"),
                 kind="hybrid",
             ))
-        return hits
+        if not candidates:
+            return []
+
+        try:
+            ranked = Reranker().rerank(
+                query, [h.content for h in candidates], top_n=k
+            )
+        except Exception as exc:
+            warning("rerank_skipped", error=str(exc), note="退回融合排序")
+            ranked = []
+
+        if not ranked:
+            return candidates[:k]
+
+        hits: List[SpecHit] = []
+        for idx, rel in ranked:
+            if idx >= len(candidates):
+                continue
+            h = candidates[idx]
+            # 用精排相关度覆盖融合分，便于上层按分数解读
+            hits.append(SpecHit(
+                clause_id=h.clause_id,
+                title=h.title,
+                content=h.content,
+                source=h.source,
+                score=round(min(max(rel, 0.0), 1.0), 4),
+                page=h.page,
+                kind="rerank",
+            ))
+            # 弱召回：只上报不拦截，拒答策略归生成层
+            try:
+                rerank_min_score = float(getattr(self.cfg.retrieval, "rerank_min_score", 0.40))
+            except Exception:
+                rerank_min_score = 0.40
+            if hits:
+                top = max(float(h.score) for h in hits)
+                if top < rerank_min_score:
+                    warning("retrieval_weak", top_score=round(top, 4),
+                            threshold=rerank_min_score, query=query,
+                            note="相关度过低，建议生成层拒答")
+        return hits[:k]
 
     def search_with_threshold(self, query: str,
                               top_k: Optional[int] = None) -> List[SpecHit]:
         """带拒答阈值的检索：库里没有就返回 []，让上层去说「查不到」。"""
         hits = self.search(query, top_k)
-        if not hits or hits[0].score < self.cfg.retrieval.min_score:
+        if not hits or hits[0].score < self.cfg.retrieval.rerank_min_score:
             return []
-        return [h for h in hits if h.score >= self.cfg.retrieval.min_score]
+        return [h for h in hits if h.score >= self.cfg.retrieval.rerank_min_score]
 
     def clear(self) -> None:
         if self._pg:

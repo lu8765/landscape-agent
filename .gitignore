@@ -13,3 +13,4 @@ data/*.db
 *.sqlite3
 .vscode/
 .idea/
+data/sessions.json

@@ -10,13 +10,16 @@
 注意这里刻意**不用 LLM**：1-4 步的目标是「能跑的景观检索工具」，
 框架是否成立必须先用确定性方式验证。步骤 6 把 llm_draft 插进
 _compose 的位置即可，其余流程与测试全部复用。
+
+工具边界约定（唯一口径，勿在别处再拆壳）：
+    ToolRegistry.call() -> ToolResult
+    本模块统一用 _tool_payload() 取 data 字典，用 _tool_ok() 判成功。
 """
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Sequence
 
-from common.config import SLOT_QUESTIONS, get_settings
-from common.logger import timed, warning
+from common.logger import timed
 from common.types import SpecHit, Violation
 from infra.data_center.vector_store import VectorStore
 from infra.inspector.validator import Inspector
@@ -26,6 +29,35 @@ from .schema import AgentState, BusinessResult, CheckResult
 from .tools import ToolRegistry, cite, format_hits
 
 _MAX_RETRY = 1
+
+
+# ---------------------------------------------------------------- 工具边界适配
+
+
+from typing import Any, Dict, Optional
+
+def _tool_payload(res: Any) -> Dict[str, Any]:
+    """拆工具返回值：兼容 dict / ToolResult / ToolResult 套 ToolResult。"""
+    seen = 0
+    cur = res
+    while seen < 5:
+        seen += 1
+        if isinstance(cur, dict):
+            return cur
+        data = getattr(cur, "data", None)
+        if data is None:
+            return {}
+        cur = data
+    return cur if isinstance(cur, dict) else {}
+
+
+def _tool_ok(res: Any) -> bool:
+    return bool(getattr(res, "ok", False) or
+                (isinstance(res, dict) and res.get("ok")))
+
+def _tool_error(res: Any) -> str:
+    return str(getattr(res, "error", None) or
+               (res.get("error") if isinstance(res, dict) else None) or "")
 
 
 # ---------------------------------------------------------------- 节点实现
@@ -38,12 +70,16 @@ async def node_compute(state: AgentState, tools: ToolRegistry) -> AgentState:
             continue
         name = str(step["tool"])
         gate(name, "auto", False)
-        data = await tools.call(name, dict(step["args"]))
-        if data.get("ok"):
-            state.computed.update({k: v for k, v in data.items() if k != "formula"})
-            state.step_trace.append(f"calc:{data.get('formula')}")
+        res = await tools.call(name, dict(step["args"]))
+        if _tool_ok(res):
+            data = _tool_payload(res)
+            state.computed.update(
+                {k: v for k, v in data.items() if k not in ("ok", "formula", "error")}
+            )
+            if data.get("formula"):
+                state.step_trace.append(f"calc:{data['formula']}")
         else:
-            state.step_trace.append(f"calc_failed:{data.get('error')}")
+            state.step_trace.append(f"calc_failed:{_tool_error(res)}")
     return state
 
 
@@ -53,13 +89,25 @@ async def node_retrieve(state: AgentState, tools: ToolRegistry,
     query = state.query or _build_query(state)
     if state.computed.get("value") is not None:
         query = f"{query} 绿地率 {state.computed['value']}%"
+
     args: Dict[str, Any] = {"query": query, "top_k": state.slots.get("top_k") or 5}
     if source:
         args["source"] = source
-    data = await tools.call("spec_search", args)
-    state.hits = [SpecHit(**h) for h in data["hits"]]
-    state.slots.setdefault("query", query)
-    state.step_trace.append(f"retrieve:{data['count']}hits@{data['backend']}")
+
+    res = await tools.call("spec_search", args)
+    payload = _tool_payload(res)
+    hits = payload.get("hits") or []
+
+    # 兜底：首轮无命中时，用纯查询词再试一次（去掉计算结果后缀）
+    if not hits and state.computed.get("value") is not None:
+        args2: Dict[str, Any] = {"query": state.query or _build_query(state),
+                                 "top_k": args["top_k"]}
+        if source:
+            args2["source"] = source
+        res2 = await tools.call("spec_search", args2)
+        hits = _tool_payload(res2).get("hits") or []
+
+    state.hits = [SpecHit(**h) if isinstance(h, dict) else h for h in hits]
     return state
 
 
@@ -131,17 +179,17 @@ async def run_check(
 
     # 5) 检测 + 一次重试闭环
     state = await node_check(state, inspector)
-    while not state.check.passed and state.retry < _MAX_RETRY:      # type: ignore[union-attr]
+    while not state.check.passed and state.retry < _MAX_RETRY:
         state.retry += 1
         state.answer = _compose(state, retry=True)
         state = await node_check(state, inspector)
 
-    if not state.check.passed:                                       # type: ignore[union-attr]
+    if not state.check.passed:
         return BusinessResult(
             type="REJECTED",
             draft=state.answer,
-            findings=[_with_clause(v, state.hits) for v in state.check.rule_violations()],  # type: ignore[union-attr]
-            violations=[v.to_dict() for v in state.check.violations],      # type: ignore[union-attr]
+            findings=[_with_clause(v, state.hits) for v in state.check.rule_violations()],
+            violations=[v.to_dict() for v in state.check.violations],
             sources=[h.source for h in state.hits],
             citations=[cite(h) for h in state.hits],
             trace={"retry": state.retry, "step_trace": state.step_trace},
@@ -154,9 +202,8 @@ async def run_check(
         citations=[cite(h) for h in state.hits],
         slots=dict(state.slots),
         new_slots=_new_slots(state),
-        findings=[v.message for v in state.check.violations if v.level == "WARN"],  # type: ignore[union-attr]
-        violations=[v.to_dict() for v in state.check.violations      # type: ignore[union-attr]
-                    if v.level == "WARN"],
+        findings=[v.message for v in state.check.violations if v.level == "WARN"],
+        violations=[v.to_dict() for v in state.check.violations if v.level == "WARN"],
         trace={"retry": state.retry, "step_trace": state.step_trace,
                "computed": dict(state.computed)},
     )
@@ -220,7 +267,3 @@ def _build_query(state: AgentState) -> str:
 
 
 __all__ = ["run_check", "node_compute", "node_retrieve", "node_check"]
-
-
-
-

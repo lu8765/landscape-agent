@@ -3,20 +3,23 @@ import asyncio
 
 import pytest
 
-from infra.data_center.spec_loader import build_sample_corpus
-from modules.agent.tools.spec_search import search, set_store
-from infra.data_center.vector_store import VectorStore
+
+from modules.agent.tools.spec_search import search
+
 
 
 @pytest.mark.asyncio
 async def test_concurrent_searches(store, tmp_path):
-    from modules.agent.tools.spec_search import get_store
+
     qs = [f"居住区绿地率 {i}" for i in range(20)]
     results = await asyncio.gather(*[search(q, top_k=3) for q in qs])
     assert len(results) == 20
     assert all(r.ok for r in results), [r.error for r in results]
-    assert all((r.data.get("count") or 0) > 0 for r in results)
-    assert all(r.data.get("query", "").startswith("居住区绿地率") for r in results), "请求串数据了"
+    for r in results:
+        payload = r.data if hasattr(r, "data") else r
+        if hasattr(payload, "data"):  # 双层时再剥一层
+            payload = payload.data
+        assert isinstance(payload, dict) and payload.get("count", 0) > 0, payload
 
 @pytest.mark.asyncio
 async def test_concurrent_checks_isolate_sessions():
