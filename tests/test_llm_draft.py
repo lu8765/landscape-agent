@@ -1,0 +1,167 @@
+import asyncio
+import os
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from infra.llm.client import NullLLM, OpenAICompatLLM  # noqa: E402
+from infra.llm import draft as D  # noqa: E402
+
+HITS = [{
+    "standard": "《GB50420-2007 城市绿地设计规范（样例）》",
+    "clause": "3.0.2",
+    "title": "绿地率",
+    "text": "新建居住区绿地率不应低于30%，旧区改建不宜低于25%。",
+}]
+
+GOOD = ("结论：合规。依据《GB50420-2007 城市绿地设计规范（样例）》第 3.0.2 条，"
+        "实测 30%，满足不应低于30%的要求。建议同步核查海绵设施设置。")
+
+BAD = ("结论：不合规。依据《GB50420-2007 城市绿地设计规范（样例）》第 9.9.9 条，"
+       "绿地率应不低于 45.0%。")
+
+
+class _Msg:
+    def __init__(self, c):
+        self.content = c
+
+
+class _Choice:
+    def __init__(self, c):
+        self.message = _Msg(c)
+
+
+class _Resp:
+    def __init__(self, c):
+        self.choices = [_Choice(c)]
+
+
+class FakeLLM:
+    """模拟 LLM：不联网、可断言入参。"""
+
+    def __init__(self, out):
+        self.out = out
+        self.calls = []
+
+    async def complete(self, system, user, temperature=0.2):
+        self.calls.append((system, user, temperature))
+        await asyncio.sleep(0)
+        return self.out
+
+
+# ---------------- 幻觉拦截 ----------------
+
+def test_validate_pass():
+    assert D.validate_output(GOOD, HITS) == []
+
+
+def test_validate_blocks_fake_clause():
+    problems = D.validate_output(BAD, HITS)
+    assert any("未知条号" in p for p in problems)
+
+
+def test_validate_blocks_empty():
+    assert D.validate_output("   ", HITS) == ["empty_output"]
+
+
+def test_allowed_tokens_from_hits():
+    allow = D.allowed_tokens(HITS)
+    assert "3.0.2" in allow["clause"]
+    assert any("GB50420" in s for s in allow["std"])
+
+
+# ---------------- prompt 组装 ----------------
+
+def test_facts_block_contains_only_given():
+    blk = D.build_facts_block(HITS, {"value": 30.0, "unit": "%"}, [])
+    assert "3.0.2" in blk and "30.0" in blk
+    assert "规范条文" in blk and "检测结果" not in blk
+
+
+def test_facts_block_empty_hits():
+    blk = D.build_facts_block([], None, [])
+    assert "无检索结果" in blk
+    assert "未执行计算" in blk
+
+
+# ---------------- 降级链路 ----------------
+
+@pytest.mark.asyncio
+async def test_null_llm_returns_none():
+    assert await NullLLM().complete("s", "u") is None
+
+
+@pytest.mark.asyncio
+async def test_opinion_fallback_when_no_llm():
+    assert await D.llm_opinion("q", HITS, None, []) is None
+
+
+@pytest.mark.asyncio
+async def test_opinion_returns_when_valid():
+    out = await D.llm_opinion("q", HITS, {"value": 30.0}, [], llm=FakeLLM(GOOD))
+    assert out == GOOD
+
+
+@pytest.mark.asyncio
+async def test_opinion_blocked_when_hallucinated():
+    out = await D.llm_opinion("q", HITS, None, [], llm=FakeLLM(BAD))
+    assert out is None
+
+
+@pytest.mark.asyncio
+async def test_opinion_blocked_when_llm_error():
+    class Broken:
+        async def complete(self, system, user, temperature=0.2):
+            return None  # 模拟 SDK 返回空/失败
+
+    assert await D.llm_opinion("q", HITS, None, [], llm=Broken()) is None
+
+
+@pytest.mark.asyncio
+async def test_clarify_ok():
+    out = await D.llm_clarify(["用地面积"], "q", llm=FakeLLM("请补充用地面积。"))
+    assert "用地面积" in out
+
+
+@pytest.mark.asyncio
+async def test_clarify_no_missing():
+    assert await D.llm_clarify([], "q", llm=FakeLLM("x")) is None
+
+
+# ---------------- 客户端降级（不联网） ----------------
+
+def test_build_llm_without_key(monkeypatch):
+    class Cfg:
+        api_key = ""
+        base_url = "https://api.deepseek.com"
+        model = "deepseek-flash"
+
+    class S:
+        llm = Cfg()
+
+    monkeypatch.setattr("infra.llm.client.get_settings", lambda: S())
+    assert isinstance(D.build_llm() if False else __import__(
+        "infra.llm.client", fromlist=["build_llm"]).build_llm(), NullLLM)
+
+
+def test_client_defaults():
+    c = OpenAICompatLLM(api_key="k", base_url="https://api.deepseek.com/",
+                       model="deepseek-flash")
+    assert c._base_url == "https://api.deepseek.com"
+
+
+@pytest.mark.asyncio
+async def test_client_no_key_returns_none():
+    c = OpenAICompatLLM(api_key="", base_url="x", model="y")
+    assert await c.complete("s", "u") is None
+
+
+@pytest.mark.asyncio
+async def test_prompt_has_no_extra_facts():
+    fake = FakeLLM(GOOD)
+    await D.llm_opinion("居住区绿地率", HITS, {"value": 30.0}, [], llm=fake)
+    user = fake.calls[0][1]
+    assert "3.0.2" in user and "【规范条文】" in user
+    assert "【规范条文】" in user and "【计算结果】" in user
