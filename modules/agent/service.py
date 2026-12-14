@@ -85,29 +85,22 @@ async def node_compute(state: AgentState, tools: ToolRegistry) -> AgentState:
 
 async def node_retrieve(state: AgentState, tools: ToolRegistry,
                         source: Optional[str] = None) -> AgentState:
-    """检索节点：拿计算结果当查询词，条号命中会被强加权。"""
-    query = state.query or _build_query(state)
-    if state.computed.get("value") is not None:
-        query = f"{query} 绿地率 {state.computed['value']}%"
+    query = (state.query or "").strip() or _build_query(state)
 
     args: Dict[str, Any] = {"query": query, "top_k": state.slots.get("top_k") or 5}
     if source:
         args["source"] = source
-
     res = await tools.call("spec_search", args)
     payload = _tool_payload(res)
-    hits = payload.get("hits") or []
+    raw = [h for h in (payload.get("hits") or []) if isinstance(h, dict)]   # ← 原始 dict，带 score
 
-    # 兜底：首轮无命中时，用纯查询词再试一次（去掉计算结果后缀）
-    if not hits and state.computed.get("value") is not None:
-        args2: Dict[str, Any] = {"query": state.query or _build_query(state),
-                                 "top_k": args["top_k"]}
-        if source:
-            args2["source"] = source
+    if not raw:
+        args2 = {"query": "居住区绿地率 规范条文要求", "top_k": args["top_k"]}
         res2 = await tools.call("spec_search", args2)
-        hits = _tool_payload(res2).get("hits") or []
+        raw = [h for h in (_tool_payload(res2).get("hits") or []) if isinstance(h, dict)]
 
-    state.hits = [SpecHit(**h) if isinstance(h, dict) else h for h in hits]
+    state.hits = [SpecHit(**h) for h in raw]     # 规则校验继续用 SpecHit，不动
+    state.raw_hits = raw                          # ← 只放 state，不进 BusinessResult
     return state
 
 
@@ -192,7 +185,10 @@ async def run_check(
             violations=[v.to_dict() for v in state.check.violations],
             sources=[h.source for h in state.hits],
             citations=[cite(h) for h in state.hits],
-            trace={"retry": state.retry, "step_trace": state.step_trace},
+            raw_hits=list(getattr(state, "raw_hits", []) or []),
+            trace={"retry": state.retry, "step_trace": state.step_trace,
+                   "computed": dict(state.computed),
+                   "query_used": state.query},
         )
 
     out = BusinessResult(
@@ -200,13 +196,17 @@ async def run_check(
         draft=state.answer,
         sources=[h.source for h in state.hits],
         citations=[cite(h) for h in state.hits],
+        raw_hits=list(getattr(state, "raw_hits", []) or []),
         slots=dict(state.slots),
         new_slots=_new_slots(state),
         findings=[v.message for v in state.check.violations if v.level == "WARN"],
         violations=[v.to_dict() for v in state.check.violations if v.level == "WARN"],
         trace={"retry": state.retry, "step_trace": state.step_trace,
-               "computed": dict(state.computed)},
+               "raw_hits": list(getattr(state, "raw_hits", []) or []),
+               "computed": dict(state.computed),
+               "query_used": state.query},
     )
+
     validate_output(out.to_dict())
     return out
 

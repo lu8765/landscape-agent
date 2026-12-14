@@ -102,6 +102,7 @@ class BusinessResult:
     new_slots: Dict[str, str] = field(default_factory=dict)
     findings: List[str] = field(default_factory=list)
     violations: List[Dict[str, Any]] = field(default_factory=list)
+    raw_hits: List[Dict[str, Any]] = field(default_factory=list)
     trace: Dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -114,5 +115,6 @@ class BusinessResult:
             "sources": self.sources, "citations": self.citations,
             "slots": self.slots, "new_slots": self.new_slots,
             "findings": self.findings, "violations": self.violations,
+            "raw_hits": self.raw_hits,
             "trace": self.trace,
         }

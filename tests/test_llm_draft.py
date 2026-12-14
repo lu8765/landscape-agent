@@ -3,11 +3,16 @@ import os
 import sys
 
 import pytest
+from pydantic import Field
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from infra.llm.client import NullLLM, OpenAICompatLLM  # noqa: E402
-from infra.llm import draft as D  # noqa: E402
+from infra.llm.client import (  # noqa: E402
+    NullLLM,
+    OpenAICompatLLM,
+    build_llm,
+)
+from infra.llm import draft as d  # noqa: E402
 
 HITS = [{
     "standard": "《GB50420-2007 城市绿地设计规范（样例）》",
@@ -46,6 +51,8 @@ class FakeLLM:
         self.calls = []
 
     async def complete(self, system, user, temperature=0.2):
+        # 显式“使用”形参，消掉 PyCharm 未使用告警
+        _ = (system, user, temperature)
         self.calls.append((system, user, temperature))
         await asyncio.sleep(0)
         return self.out
@@ -54,20 +61,20 @@ class FakeLLM:
 # ---------------- 幻觉拦截 ----------------
 
 def test_validate_pass():
-    assert D.validate_output(GOOD, HITS) == []
+    assert d.validate_output(GOOD, HITS) == []
 
 
 def test_validate_blocks_fake_clause():
-    problems = D.validate_output(BAD, HITS)
+    problems = d.validate_output(BAD, HITS)
     assert any("未知条号" in p for p in problems)
 
 
 def test_validate_blocks_empty():
-    assert D.validate_output("   ", HITS) == ["empty_output"]
+    assert d.validate_output("   ", HITS) == ["empty_output"]
 
 
 def test_allowed_tokens_from_hits():
-    allow = D.allowed_tokens(HITS)
+    allow = d.allowed_tokens(HITS)
     assert "3.0.2" in allow["clause"]
     assert any("GB50420" in s for s in allow["std"])
 
@@ -75,13 +82,13 @@ def test_allowed_tokens_from_hits():
 # ---------------- prompt 组装 ----------------
 
 def test_facts_block_contains_only_given():
-    blk = D.build_facts_block(HITS, {"value": 30.0, "unit": "%"}, [])
+    blk = d.build_facts_block(HITS, {"value": 30.0, "unit": "%"}, [])
     assert "3.0.2" in blk and "30.0" in blk
     assert "规范条文" in blk and "检测结果" not in blk
 
 
 def test_facts_block_empty_hits():
-    blk = D.build_facts_block([], None, [])
+    blk = d.build_facts_block([], None, [])
     assert "无检索结果" in blk
     assert "未执行计算" in blk
 
@@ -95,18 +102,18 @@ async def test_null_llm_returns_none():
 
 @pytest.mark.asyncio
 async def test_opinion_fallback_when_no_llm():
-    assert await D.llm_opinion("q", HITS, None, []) is None
+    assert await d.llm_opinion("q", HITS, None, []) is None
 
 
 @pytest.mark.asyncio
 async def test_opinion_returns_when_valid():
-    out = await D.llm_opinion("q", HITS, {"value": 30.0}, [], llm=FakeLLM(GOOD))
+    out = await d.llm_opinion("q", HITS, {"value": 30.0}, [], llm=FakeLLM(GOOD))
     assert out == GOOD
 
 
 @pytest.mark.asyncio
 async def test_opinion_blocked_when_hallucinated():
-    out = await D.llm_opinion("q", HITS, None, [], llm=FakeLLM(BAD))
+    out = await d.llm_opinion("q", HITS, None, [], llm=FakeLLM(BAD))
     assert out is None
 
 
@@ -114,27 +121,44 @@ async def test_opinion_blocked_when_hallucinated():
 async def test_opinion_blocked_when_llm_error():
     class Broken:
         async def complete(self, system, user, temperature=0.2):
-            return None  # 模拟 SDK 返回空/失败
+            _ = (self, system, user, temperature)  # 消 static 误报 + 未用形参
+            return None
 
-    assert await D.llm_opinion("q", HITS, None, [], llm=Broken()) is None
+    assert await d.llm_opinion("q", HITS, None, [], llm=Broken()) is None
 
 
 @pytest.mark.asyncio
 async def test_clarify_ok():
-    out = await D.llm_clarify(["用地面积"], "q", llm=FakeLLM("请补充用地面积。"))
+    out = await d.llm_clarify(["用地面积"], "q", llm=FakeLLM("请补充用地面积。"))
     assert "用地面积" in out
 
 
 @pytest.mark.asyncio
 async def test_clarify_no_missing():
-    assert await D.llm_clarify([], "q", llm=FakeLLM("x")) is None
+    assert await d.llm_clarify([], "q", llm=FakeLLM("x")) is None
 
 
 # ---------------- 客户端降级（不联网） ----------------
 
 def test_build_llm_without_key(monkeypatch):
     class Cfg:
-        api_key = ""
+        api_key = ""          # ← 改成实例值，别用 Field（避免 FieldInfo）
+        base_url = ""
+        model = "deepseek-flash"
+
+    class S:
+        llm = Cfg()
+
+    # 关键：屏蔽环境变量兜底，保证"无 key"场景纯净
+    for k in ("LLM_API_KEY", "DEEPSEEK_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr("infra.llm.client.get_settings", lambda: S())
+
+    assert isinstance(build_llm(), NullLLM)
+
+def test_build_llm_with_key(monkeypatch):
+    class Cfg:
+        api_key = "sk-test"
         base_url = "https://api.deepseek.com"
         model = "deepseek-flash"
 
@@ -142,13 +166,11 @@ def test_build_llm_without_key(monkeypatch):
         llm = Cfg()
 
     monkeypatch.setattr("infra.llm.client.get_settings", lambda: S())
-    assert isinstance(D.build_llm() if False else __import__(
-        "infra.llm.client", fromlist=["build_llm"]).build_llm(), NullLLM)
-
+    assert isinstance(build_llm(), OpenAICompatLLM)
 
 def test_client_defaults():
     c = OpenAICompatLLM(api_key="k", base_url="https://api.deepseek.com/",
-                       model="deepseek-flash")
+                        model="deepseek-flash")
     assert c._base_url == "https://api.deepseek.com"
 
 
@@ -161,7 +183,7 @@ async def test_client_no_key_returns_none():
 @pytest.mark.asyncio
 async def test_prompt_has_no_extra_facts():
     fake = FakeLLM(GOOD)
-    await D.llm_opinion("居住区绿地率", HITS, {"value": 30.0}, [], llm=fake)
+    await d.llm_opinion("居住区绿地率", HITS, {"value": 30.0}, [], llm=fake)
     user = fake.calls[0][1]
     assert "3.0.2" in user and "【规范条文】" in user
     assert "【规范条文】" in user and "【计算结果】" in user

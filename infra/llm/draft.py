@@ -11,9 +11,10 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, Iterable, List, Optional
+from collections.abc import Iterable, Mapping
+from typing import Any, Dict, List, Optional, Set
 
-from common.logger import info, warn
+from common.logger import info, warning
 from infra.llm.client import LLMClient, NullLLM
 
 SYSTEM_PROMPT = """你是景观设计合规审查助手，服务于中国景观/园林设计项目的规范核查。
@@ -29,70 +30,151 @@ _CLAUSE_RE = re.compile(r"\d{1,2}\.\d{1,2}(?:\.\d{1,2})?")
 _STD_RE = re.compile(r"[A-Z]{1,4}\s?\d{2,5}(?:[-—]\d{4})?")
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:%|％|㎡|平方米|米|m|人|cm)")
 
+# prompt 分段标题（单测断言依赖「【规范条文】」，勿改名）
+_H_title = "【规范条文】"
+_C_title = "【计算结果】"
+_V_title = "【检测中台结论（不得推翻）】"
+
+
+# ---------------------------------------------------------------- 小工具
+
+
+def _norm_num(s: str) -> str:
+    """数值归一化：30.0% / 30% / 30.0 ％ → '30'"""
+    t = str(s).replace("％", "").replace("%", "").strip()
+    try:
+        return str(float(t)).rstrip("0").rstrip(".")
+    except ValueError:
+        return t
+
+
+def _fmt_src(src: str) -> str:
+    """标准名统一包一层书名号；已带《》时先剥掉再包，避免《《…》》。"""
+    s = (src or "").strip()
+    if not s:
+        return ""
+    s = s.strip("《》").strip()
+    return f"《{s}》" if s else ""
+
 
 # ---------------------------------------------------------------- 事实注入
 
 
 def _hit_text(hit: Any) -> str:
-    """把 hit（dict 或对象）统一摊平成可注入文本。"""
-    if isinstance(hit, dict):
-        std = hit.get("standard") or hit.get("source") or ""
-        clause = hit.get("clause") or hit.get("clause_no") or ""
-        title = hit.get("title") or ""
-        body = hit.get("text") or hit.get("content") or ""
-    else:
-        std = getattr(hit, "standard", "") or getattr(hit, "source", "")
-        clause = getattr(hit, "clause", "") or getattr(hit, "clause_no", "")
-        title = getattr(hit, "title", "")
-        body = getattr(hit, "text", "") or getattr(hit, "content", "")
-    head = " ".join(x for x in (std, str(clause), title) if x)
+    """按真实字段拼装注入文本：必须带原文与限值，否则模型只能瞎猜。"""
+    if not isinstance(hit, Mapping):
+        return "- " + str(hit)
+    src = _fmt_src(hit.get("source") or hit.get("standard") or "")
+    cid = hit.get("clause_id") or hit.get("clause") or ""
+    title = hit.get("title") or ""
+    body = hit.get("content") or hit.get("text") or ""
+    head = " ".join(x for x in (src, f"第{cid}条" if cid else "", title) if x)
     return f"- {head}：{body}".strip()
 
 
-def build_facts_block(hits: Iterable[Any], computed: Optional[Dict[str, Any]],
-                      violations: Iterable[str]) -> str:
-    """组装「给定材料」：这是模型唯一允许引用的事实集合。"""
+def build_facts_block(hits, computed, violations, inspector_draft: str = "") -> str:
     parts: List[str] = []
-
     lines = [_hit_text(h) for h in (hits or [])]
-    parts.append("【规范条文】\n" + ("\n".join(lines) if lines else "（无检索结果）"))
+    parts.append(_H_title + "\n"
+                 + ("\n".join(lines) if lines else "（无检索结果）"))
 
     if computed:
-        parts.append("【计算结果】\n- " + ", ".join(
-            f"{k}={v}" for k, v in computed.items()
-            if v not in (None, "")))
+        val = computed.get("value")
+        unit = computed.get("unit") or ""
+        extra = computed.get("formula") or ""
+        label = str(computed.get("metric") or "绿地率")
+        body = f"- {label} = {val}{unit}" if val is not None else "- " + str(computed)
+        if extra:
+            body += f"\n- 计算式：{extra}"
+        parts.append(_C_title + "（已确认事实，必须直接采用）\n" + body)
     else:
-        parts.append("【计算结果】\n（本轮未执行计算，不得自行推算任何数值）")
+        parts.append(_C_title + "\n（本轮未执行计算，不得自行推算任何数值）")
 
-    vio = list(violations or [])
-    parts.append("【检测中台结论】\n" + ("\n".join(f"- {v}" for v in vio)
-                                   if vio else "- 未发现硬性不合规项"))
+    vio = [str(v) for v in (violations or [])]
+    parts.append(_V_title + "\n"
+                 + ("\n".join(f"- {v}" for v in vio) if vio else "- 未发现硬性不合规项"))
+    if inspector_draft:
+        parts.append("【执行核已确认的判定（只需专业表述，不要重新判定）】\n"
+                     + inspector_draft.strip())
     return "\n\n".join(parts)
 
 
 def build_evidence_prompt(question: str, facts: str) -> str:
-    return (f"【用户问题】\n{question or '（未指明）'}\n\n"
-            f"{facts}\n\n"
-            f"【任务】\n基于以上给定材料，写一段合规审查意见："
-            f"先给结论（合规/不合规/无法判断），再逐条列出依据（含条号），"
-            f"最后给 1-2 条可执行建议。")
-
-
-def build_clarify_prompt(missing: List[str], question: str) -> str:
-    return (f"【用户问题】\n{question or '（未指明）'}\n\n"
-            f"【缺失信息】\n" + "\n".join(f"- {m}" for m in missing) + "\n\n"
-            f"【任务】\n用一句话向用户追问上述缺失信息，"
-            f"说明需要什么、用途是什么，语气礼貌专业，不超过 60 字。")
+    return (f"【用户问题】\n{question or '（未指明）'}\n\n{facts}\n\n"
+            f"【任务】\n基于给定材料写合规审查意见：先结论，再逐条依据"
+            f"（条号+标准名+原文限值），最后 1-2 条建议。\n"
+            f"【禁止】\n"
+            f"- 禁止声称材料未提供条文正文或限值（材料已附原文）\n"
+            f"- 禁止声称未执行计算（结果已给出）\n"
+            f"- 禁止推翻检测中台结论；仅材料确无的项目才写「需补充」")
 
 
 # ---------------------------------------------------------------- 幻觉拦截
 
 
+def _limit_tokens(hits: Iterable[Any]) -> Set[str]:
+    """从 hits 抽允许的「规范限值」集合（归一化后）。"""
+    allow: Set[str] = set()
+    for h in (hits or []):
+        body = _hit_text(h)
+        for m in re.finditer(
+            r"(?:不应低于|不宜低于|不应大于|不宜小于|不小于|不大于|不应超过|不宜超过)"
+            r"\s*([0-9.]+)\s*[%％]", body):
+            allow.add(_norm_num(m.group(1)))
+        for m in re.finditer(r"([0-9.]+)\s*(?:㎡|平方米|cm|m)", body):
+            allow.add(_norm_num(m.group(1)))
+    return allow
+
+
+def validate_output(draft: str, hits) -> List[str]:
+    """幻觉拦截：条号 / 标准号 / 规范限值 + 事实否认自检。
+
+    计算值（如 36.67%）与用户输入值本就不在条文里，不当幻觉拦；
+    只有「规范要求 X%」这类阈值型陈述才核对。
+    """
+    text = draft or ""
+    if not text.strip():
+        return ["empty_output"]
+
+    allow_clause: Set[str] = set()
+    allow_std: Set[str] = set()
+    for h in (hits or []):
+        blob = _hit_text(h)
+        allow_clause.update(_CLAUSE_RE.findall(blob))
+        allow_std.update(x.replace(" ", "") for x in _STD_RE.findall(blob))
+
+    problems: List[str] = []
+    cited = {m.group(1) for m in re.finditer(
+        r"第?\s*([1-9]\d{0,2}(?:\.[1-9]\d{0,2}){1,2})\s*条", text)}
+    bad = sorted(c for c in cited if c not in allow_clause)
+    if bad:
+        problems.append("未知条号:" + ",".join(bad))
+
+    out_std = {x.replace(" ", "") for x in _STD_RE.findall(text)}
+    bad_std = sorted(x for x in out_std if x not in allow_std)
+    if bad_std:
+        problems.append("未知标准号:" + ",".join(bad_std))
+
+    allow_limit = _limit_tokens(hits)
+    for m in re.finditer(
+        r"(?:不应低于|不应大于|不宜小于|不宜低于|不应超过|不宜超过|规定|要求|标准)"
+        r"\s*([0-9.]+)\s*[%％]", text):
+        if _norm_num(m.group(1)) not in allow_limit:
+            problems.append("未知限值:" + m.group(1) + "%")
+
+    # 关键：模型否认已给事实 → 判幻觉，回退执行核模板
+    deny = ["未提供条文正文", "未给出具体限值", "未载明", "未给出任何条文",
+            "本轮未执行计算", "未执行绿地率计算", "材料未提供计算结果"]
+    if (hits or []) and any(d in text for d in deny):
+        problems.append("事实否认:材料已含条文/计算结果却称未提供")
+    return problems
+
+
 def allowed_tokens(hits: Iterable[Any]) -> Dict[str, set]:
     """从 hits 抽出模型允许引用的条号 / 标准号 / 数字。"""
-    clause: set = set()
-    std: set = set()
-    nums: set = set()
+    clause: Set[str] = set()
+    std: Set[str] = set()
+    nums: Set[str] = set()
     for h in (hits or []):
         blob = _hit_text(h)
         clause.update(_CLAUSE_RE.findall(blob))
@@ -101,39 +183,26 @@ def allowed_tokens(hits: Iterable[Any]) -> Dict[str, set]:
     return {"clause": clause, "std": std, "num": nums}
 
 
-def validate_output(draft: str, hits: Iterable[Any]) -> List[str]:
-    """返回幻觉问题列表；空列表 = 通过。"""
-    text = draft or ""
-    if not text.strip():
-        return ["empty_output"]
-
-    allow = allowed_tokens(hits)
+def check_limits(text: str, hits: Iterable[Any]) -> List[str]:
+    """只校验『规范限值』类数值，放行计算值与用户输入值。"""
+    allow = _limit_tokens(hits)
     problems: List[str] = []
-
-    # 条号校验：只检查"第X条 / X条"的引用形态，避免把 30.0% 之类数值误判为条号
-    cited = {m.group(1) for m in
-             re.finditer(r"第?\s*([1-9]\d{0,2}(?:\.[1-9]\d{0,2}){1,2})\s*条", text)}
-    bad_clauses = sorted(cited - allow["clause"])
-    if bad_clauses:
-        problems.append("未知条号:" + ",".join(bad_clauses))
-
-    out_std = {x.replace(" ", "") for x in _STD_RE.findall(text)}
-    bad_std = sorted(out_std - allow["std"])
-    if bad_std:
-        problems.append("未知标准号:" + ",".join(bad_std))
-
-    # 数值严格校验：模型不得改动 hits/computed 里的数字；
-    # 命中"应/不应/不宜/不低于/不应低于"附近的数字才算规范阈值，避免误伤
-    allow_nums = allow["num"]
-    for m in re.finditer(r"(\d+(?:\.\d+)?)\s*(%|％|㎡|平方米|cm)", text):
-        token = m.group(0)
-        if token not in allow_nums:
-            problems.append("未知数值:" + token)
-
+    for m in re.finditer(
+        r"(?:不应低于|不应大于|不宜小于|不宜低于|不应超过|不宜超过|规定|要求|标准)"
+        r"\s*([0-9.]+)\s*[%％]", text or ""):
+        if _norm_num(m.group(1)) not in allow:
+            problems.append("未知限值:" + m.group(1) + "%")
     return problems
 
 
 # ---------------------------------------------------------------- 对外入口
+
+
+def build_clarify_prompt(missing: List[str], question: str) -> str:
+    return (f"【用户问题】\n{question or '（未指明）'}\n\n"
+            f"【缺失信息】\n" + "\n".join(f"- {m}" for m in missing) + "\n\n"
+            f"【任务】\n用一句话向用户追问上述缺失信息，"
+            f"说明需要什么、用途是什么，语气礼貌专业，不超过 60 字。")
 
 
 async def llm_opinion(question: str, hits: Iterable[Any],
@@ -149,7 +218,7 @@ async def llm_opinion(question: str, hits: Iterable[Any],
         return None
     problems = validate_output(text, hits)
     if problems:
-        warn("llm_hallucination_blocked", problems=problems)
+        warning("llm_hallucination_blocked", problems=problems)
         info("llm_fallback_to_template", reason="validation_failed")
         return None
     return text

@@ -16,7 +16,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Dict, Tuple
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator,BaseModel
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # 项目根目录（本文件 = 根目录/common/config.py）
@@ -154,6 +154,12 @@ class RerankSettings(BaseSettings):
     model: str = "qwen3-rerank"
     top_n: int = 5
 
+class LLMSettings(BaseModel):
+    api_key: str =Field(default="", alias="LLM_API_KEY")
+    base_url: str = Field(default="", alias="LLM_BASE_URL")
+    model: str = "deepseek-flash"
+    timeout: float = 30.0
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -163,6 +169,13 @@ class Settings:
     geo: GeoSettings = field(default_factory=GeoSettings)
     embedding: EmbeddingSettings = field(default_factory=EmbeddingSettings)
     rerank: RerankSettings = field(default_factory=RerankSettings)
+    llm: LLMSettings = field(default_factory=LLMSettings)
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_nested_delimiter="__",  # ← 必须有，否则嵌套读不到
+        extra="ignore",  # 防止 .env 里多余变量报错
+    )
 
     def summary(self) -> Dict[str, str]:
         return {
