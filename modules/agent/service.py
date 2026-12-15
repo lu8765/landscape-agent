@@ -211,6 +211,83 @@ async def run_check(
     return out
 
 
+# ---------------------------------------------------------------- 步骤6：图入口
+
+
+async def run_graph_check(
+    query: str,
+    facts: Optional[Dict[str, object]] = None,
+    session_id: str = "default",
+    *,
+    tools: Optional[ToolRegistry] = None,
+    inspector: Optional[Inspector] = None,
+    store: Optional[VectorStore] = None,
+    auto_ingest: bool = True,
+    llm: Any = None,
+) -> BusinessResult:
+    """步骤 6 闭环入口：与 run_check 同签名同返回，内部走 StateGraph。
+
+    与 run_check 的差异只有一处：答复生成走 graph 的 opinion 节点
+    （LLM 优先 + 幻觉拦截，失败回退 _compose 模板），其余节点完全复用。
+    main.py / 第七步 api 可按需把 run_check 换成本函数，行为对历史测试透明。
+    """
+    from .graph import GraphCtx, build_pipeline
+
+    tools = tools or ToolRegistry()
+    inspector = inspector or Inspector()
+    if store is not None:
+        from .tools.spec_search import set_store
+        set_store(store)
+        if store.size == 0:
+            store.ingest_dir()
+    elif auto_ingest:
+        from .tools.spec_search import get_store
+        if get_store().size == 0:
+            get_store().ingest_dir()
+
+    state = AgentState(session_id=session_id, query=query,
+                       slots={k: str(v) for k, v in (facts or {}).items() if v not in (None, "")})
+
+    missing = inspector.missing_required(state.slots)
+    if missing:
+        state.missing = missing
+        return BusinessResult(
+            type="CLARIFY", ask=inspector.ask_for(missing),
+            slots=dict(state.slots),
+            trace={"missing": missing, "step_trace": state.step_trace},
+        )
+
+    ctx = GraphCtx(tools=tools, inspector=inspector, llm=llm, max_retry=_MAX_RETRY)
+    state = await build_pipeline().compile().arun(state, ctx)
+
+    if not (state.check and state.check.passed):
+        return BusinessResult(
+            type="REJECTED", draft=state.answer,
+            findings=[_with_clause(v, state.hits) for v in state.check.rule_violations()] if state.check else [],
+            violations=[v.to_dict() for v in state.check.violations] if state.check else [],
+            sources=[h.source for h in state.hits],
+            citations=[cite(h) for h in state.hits],
+            raw_hits=list(getattr(state, "raw_hits", []) or []),
+            trace={"retry": state.retry, "step_trace": state.step_trace,
+                   "computed": dict(state.computed), "query_used": state.query},
+        )
+
+    out = BusinessResult(
+        type="RESULT", draft=state.answer,
+        sources=[h.source for h in state.hits],
+        citations=[cite(h) for h in state.hits],
+        raw_hits=list(getattr(state, "raw_hits", []) or []),
+        slots=dict(state.slots), new_slots=_new_slots(state),
+        findings=[v.message for v in state.check.violations if v.level == "WARN"],
+        violations=[v.to_dict() for v in state.check.violations if v.level == "WARN"],
+        trace={"retry": state.retry, "step_trace": state.step_trace,
+               "raw_hits": list(getattr(state, "raw_hits", []) or []),
+               "computed": dict(state.computed), "query_used": state.query},
+    )
+    validate_output(out.to_dict())
+    return out
+
+
 # ---------------------------------------------------------------- 组装与工具函数
 
 

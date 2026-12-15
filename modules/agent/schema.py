@@ -58,6 +58,7 @@ class AgentState:
     # 工具产物
     computed: Dict[str, Any] = field(default_factory=dict)   # calculator 结果
     hits: List[SpecHit] = field(default_factory=list)        # 检索命中
+    raw_hits: List[Dict[str, Any]] = field(default_factory=list)  # 检索原始 dict（LLM 事实源）
     # 检测
     check: Optional[CheckResult] = None
     # 控制
