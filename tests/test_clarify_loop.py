@@ -13,15 +13,17 @@ def _sid(tag: str) -> str:
     return f"{tag}-{uuid.uuid4().hex[:8]}"
 
 
-@pytest.mark.parametrize("turns,expect_last", C_CASES,
-                         ids=["clarify", "chat", "unknown_cmd"])
+@pytest.mark.parametrize("case", C_CASES,
+                         ids=[c["turns"][0][:6] for c in C_CASES])
 @pytest.mark.asyncio
-async def test_clarify_types(turns, expect_last):
+async def test_clarify_types(case):
+    turns, expect_last = case["turns"], case["expect_last"]
     sid = _sid("clarify-loop")
     ctx = build_context()
     out = None
-    for i, t in enumerate(turns):
-        out = await handle(f"{sid}-{i}", t, "landscape", ctx)
+    for t in turns:
+        # 同一会话 id：跨轮槽位复用是本用例的被测语义
+        out = await handle(sid, t, "landscape", ctx)
     assert out["type"] == expect_last
 
 

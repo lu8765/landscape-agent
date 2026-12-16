@@ -1,1 +1,90 @@
-# 一键起服务：app + chroma + redis
+# 一键起服务：app + postgres（可选 pgvector / pgAdmin）
+#
+#   docker compose up -d                 # 默认：app + postgres（会话走 PG）
+#   docker compose --profile tools up -d # 额外起 pgAdmin
+#   docker compose -f docker-compose.yml -f docker-compose.override.yml up   # 本地开发
+#
+# 会话后端说明（重要）
+#   SESSION_BACKEND=memory  → 文件落盘 data/sessions，单副本可用，多副本不共享
+#   SESSION_BACKEND=postgres→ 走 LangGraph checkpointer，多副本共享，需 PG 就绪
+#   默认这里配 postgres，因为 compose 已经起了 PG；单机试跑可改成 memory 并
+#   去掉 depends_on 的 healthcheck 依赖。
+#
+# 向量库：默认 local（data/vector_store.json，随镜像带 28 条 GB 55014 条文）。
+#   切 pgvector 需 VECTOR_BACKEND=pgvector 且 PG 已装 pgvector 扩展。
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: landscape-agent:latest
+    container_name: landscape-agent
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - APP_ENV=prod
+      - APP_RELOAD=0                      # 容器内强制关闭（见 Dockerfile 注释 3）
+      - APP_HOST=0.0.0.0
+      - APP_PORT=8000
+      - SESSION_BACKEND=${SESSION_BACKEND:-postgres}
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=${POSTGRES_DB:-LandscapeAgent}
+      - POSTGRES_USER=${POSTGRES_USER:-postgres}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-postgres}
+      - VECTOR_BACKEND=${VECTOR_BACKEND:-local}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      # 会话/向量库落盘：容器重启不丢；换条文只需重建镜像或挂载覆盖
+      - ./data/sessions:/app/data/sessions
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/healthz || exit 1"]
+      interval: 30s
+      timeout: 3s
+      start_period: 20s
+      retries: 3
+    restart: unless-stopped
+    networks: [landscape-net]
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: landscape-pg
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-LandscapeAgent}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - ./data/pg:/var/lib/postgresql/data
+      # 首启自动建 pgvector 扩展（幂等；装不上不影响主流程，会降级 local）
+      - ./deploy/pg/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-LandscapeAgent}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+    networks: [landscape-net]
+
+  # 可选：数据库可视化（docker compose --profile tools up -d）
+  pgadmin:
+    image: dpage/pgadmin4:8
+    container_name: landscape-pgadmin
+    profiles: ["tools"]
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-admin@local}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-admin}
+    ports: ["${PGADMIN_PORT:-5050}:80"]
+    depends_on: [postgres]
+    networks: [landscape-net]
+
+networks:
+  landscape-net:
+    driver: bridge

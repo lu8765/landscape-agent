@@ -89,7 +89,7 @@ class SpecSearchTool(BaseTool):
     risk = "read"
     required = ("query",)
     parameters = {
-        "query": {"type": "string", "description": "检索问题或条号，如『居住区绿地率』『3.0.2』"},
+        "query": {"type": "string", "description": "检索问题或条号，如『居住区绿地率』『2.2.3』"},
         "top_k": {"type": "integer", "description": "返回条数，默认取配置值", "default": 5},
         "source": {"type": "string", "description": "限定规范来源（文件名/标准号），可选"},
         "strict": {"type": "boolean", "description": "true=低于阈值时返回空（拒答）", "default": False},

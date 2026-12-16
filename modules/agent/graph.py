@@ -25,7 +25,7 @@ from __future__ import annotations
 from typing import Any, Awaitable, Callable, Dict, Optional
 
 from common.logger import info, warning
-from infra.inspector.validator import Inspector
+from infra.facade import get_inspector
 
 from .schema import AgentState, BusinessResult
 from .tools import ToolRegistry
@@ -47,7 +47,7 @@ NodeFn = Callable[[AgentState, "GraphCtx"], Awaitable[AgentState]]
 class GraphCtx:
     """节点共享上下文：把 tools/inspector/llm 等依赖收一处，避免节点签名漂移。"""
 
-    def __init__(self, *, tools: ToolRegistry, inspector: Inspector,
+    def __init__(self, *, tools: ToolRegistry, inspector: Any,
                  llm: Any = None, max_retry: int = 1):
         self.tools = tools
         self.inspector = inspector
@@ -191,7 +191,12 @@ class _LazyCompiled:
         g.add_conditional_edges("opinion", route_after_opinion,
                                 {"opinion_retry": "opinion_retry", END: END})
         g.add_edge("opinion_retry", "opinion")
-        return _RunnableWrapper(g.compile(), ctx)
+        # 步骤 6：图执行快照持久化。PG 未配置/不可用时 lg 为 None → 不启用，
+        # 行为与原先一致；配置 POSTGRES_SESSION_BACKEND=postgres 后自动落库。
+        from modules.conversation.checkpointer import get_checkpointer
+        saver = get_checkpointer().lg
+        return _RunnableWrapper(g.compile(checkpointer=saver) if saver is not None
+                                else g.compile(), ctx)
 
 
 class _RunnableWrapper:

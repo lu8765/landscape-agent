@@ -15,16 +15,16 @@ from infra.llm.client import (  # noqa: E402
 from infra.llm import draft as d  # noqa: E402
 
 HITS = [{
-    "standard": "《GB50420-2007 城市绿地设计规范（样例）》",
-    "clause": "3.0.2",
+    "standard": "《GB 55014-2021 园林绿化工程项目规范（内置）》",
+    "clause": "2.2.3",
     "title": "绿地率",
     "text": "新建居住区绿地率不应低于30%，旧区改建不宜低于25%。",
 }]
 
-GOOD = ("结论：合规。依据《GB50420-2007 城市绿地设计规范（样例）》第 3.0.2 条，"
+GOOD = ("结论：合规。依据《GB 55014-2021 园林绿化工程项目规范（内置）》第 2.2.3 条，"
         "实测 30%，满足不应低于30%的要求。建议同步核查海绵设施设置。")
 
-BAD = ("结论：不合规。依据《GB50420-2007 城市绿地设计规范（样例）》第 9.9.9 条，"
+BAD = ("结论：不合规。依据《GB 55014-2021 园林绿化工程项目规范（内置）》第 9.9.9 条，"
        "绿地率应不低于 45.0%。")
 
 
@@ -75,15 +75,15 @@ def test_validate_blocks_empty():
 
 def test_allowed_tokens_from_hits():
     allow = d.allowed_tokens(HITS)
-    assert "3.0.2" in allow["clause"]
-    assert any("GB50420" in s for s in allow["std"])
+    assert "2.2.3" in allow["clause"]
+    assert any("GB55014" in s.replace(" ", "") for s in allow["std"])
 
 
 # ---------------- prompt 组装 ----------------
 
 def test_facts_block_contains_only_given():
     blk = d.build_facts_block(HITS, {"value": 30.0, "unit": "%"}, [])
-    assert "3.0.2" in blk and "30.0" in blk
+    assert "2.2.3" in blk and "30.0" in blk
     assert "规范条文" in blk and "检测结果" not in blk
 
 
@@ -185,5 +185,5 @@ async def test_prompt_has_no_extra_facts():
     fake = FakeLLM(GOOD)
     await d.llm_opinion("居住区绿地率", HITS, {"value": 30.0}, [], llm=fake)
     user = fake.calls[0][1]
-    assert "3.0.2" in user and "【规范条文】" in user
+    assert "2.2.3" in user and "【规范条文】" in user
     assert "【规范条文】" in user and "【计算结果】" in user

@@ -21,11 +21,13 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from common.logger import timed
 from common.types import SpecHit, Violation
-from infra.data_center.vector_store import VectorStore
-from infra.inspector.validator import Inspector
+from .analysis import build_findings, cite_of
+from infra.facade import get_data, get_inspector, get_llm
+from kernel import bus, set_data
 
 from .contracts import gate, plan_for, validate_output
-from .schema import AgentState, BusinessResult, CheckResult
+from .schema import (AgentState, BusinessResult, CheckResult,
+                    _RATE_LIMITS, is_deprecated, scope_ok, limit_unit)
 from .tools import ToolRegistry, cite, format_hits
 
 _MAX_RETRY = 1
@@ -33,8 +35,6 @@ _MAX_RETRY = 1
 
 # ---------------------------------------------------------------- 工具边界适配
 
-
-from typing import Any, Dict, Optional
 
 def _tool_payload(res: Any) -> Dict[str, Any]:
     """拆工具返回值：兼容 dict / ToolResult / ToolResult 套 ToolResult。"""
@@ -58,6 +58,23 @@ def _tool_ok(res: Any) -> bool:
 def _tool_error(res: Any) -> str:
     return str(getattr(res, "error", None) or
                (res.get("error") if isinstance(res, dict) else None) or "")
+
+
+# ---------------------------------------------------------------- 中台装配
+
+
+def _bind_store(store: Any, auto_ingest: bool) -> None:
+    """调用方传入 store 时绑到检索工具；默认走数据中台门面。"""
+    if store is not None:
+        from .tools.spec_search import set_store
+        set_store(store)
+        if int(getattr(store, "size", 0) or 0) == 0:
+            try:
+                store.ingest_dir()
+            except Exception:
+                pass
+    if auto_ingest:
+        get_data().ensure_ready()
 
 
 # ---------------------------------------------------------------- 节点实现
@@ -90,16 +107,14 @@ async def node_retrieve(state: AgentState, tools: ToolRegistry,
     args: Dict[str, Any] = {"query": query, "top_k": state.slots.get("top_k") or 5}
     if source:
         args["source"] = source
-    res = await tools.call("spec_search", args)
-    payload = _tool_payload(res)
-    raw = [h for h in (payload.get("hits") or []) if isinstance(h, dict)]   # ← 原始 dict，带 score
-
+    # 闭环 B：执行核 ⇄ 数据中台（经 kernel.bus，含超时/熔断/钩子留痕）
+    raw = await bus.retrieve(query, top_k=int(args["top_k"]), source=source,
+                             session_id=state.session_id, trace_id=state.query[:16])
     if not raw:
-        args2 = {"query": "居住区绿地率 规范条文要求", "top_k": args["top_k"]}
-        res2 = await tools.call("spec_search", args2)
-        raw = [h for h in (_tool_payload(res2).get("hits") or []) if isinstance(h, dict)]
+        raw = await bus.retrieve("居住区绿地率 规范条文要求", top_k=int(args["top_k"]),
+                                 session_id=state.session_id, trace_id=state.query[:16])
 
-    state.hits = [SpecHit(**h) for h in raw]     # 规则校验继续用 SpecHit，不动
+    state.hits = bus.to_hits(raw)                # 规则校验继续用 SpecHit，不动
     state.raw_hits = raw                          # ← 只放 state，不进 BusinessResult
     return state
 
@@ -107,8 +122,9 @@ async def node_retrieve(state: AgentState, tools: ToolRegistry,
 async def node_check(state: AgentState, inspector: Inspector) -> AgentState:
     """检测节点：输入侧规则校验 + 输出侧溯源体检，一次跑完。"""
     facts = _facts(state)
-    passed, vs = inspector.inspect(facts)
-    out_ok, out_vs = inspector.validate_output(state.answer, state.hits)
+    # 闭环 A：执行核 ⇄ 检测中台（经 kernel.bus，钩子可拦截/审计）
+    passed, vs = bus.inspect(facts, session_id=state.session_id)
+    out_ok, out_vs = bus.validate(state.answer, state.hits, session_id=state.session_id)
     all_vs = list(vs) + list(out_vs)
     state.check = CheckResult(
         passed=passed and out_ok, violations=all_vs,
@@ -131,84 +147,20 @@ async def run_check(
     inspector: Optional[Inspector] = None,
     store: Optional[VectorStore] = None,
     auto_ingest: bool = True,
+    llm: Any = None,
 ) -> BusinessResult:
-    """一次完整合规检查。这是 1-4 步对外的唯一入口，也是步骤 6 的骨架。"""
-    tools = tools or ToolRegistry()
-    inspector = inspector or Inspector()
-    if store is not None:
-        from .tools.spec_search import set_store
-        set_store(store)
-        if store.size == 0:
-            store.ingest_dir()
-    elif auto_ingest:
-        from .tools.spec_search import get_store
-        if get_store().size == 0:
-            get_store().ingest_dir()
+    """合规检查唯一入口。
 
-    state = AgentState(session_id=session_id, query=query,
-                       slots={k: str(v) for k, v in (facts or {}).items() if v not in (None, "")})
-
-    # 1) 缺料先反问：缺数据 ≠ 不合规
-    missing = inspector.missing_required(state.slots)
-    if missing:
-        state.missing = missing
-        return BusinessResult(
-            type="CLARIFY",
-            ask=inspector.ask_for(missing),
-            slots=dict(state.slots),
-            trace={"missing": missing, "step_trace": state.step_trace},
-        )
-
-    # 2) 确定性计算
-    with timed("node_compute"):
-        state = await node_compute(state, tools)
-
-    # 3) 检索取证（带计算结果）
-    with timed("node_retrieve", query=query):
-        state = await node_retrieve(state, tools)
-
-    # 4) 组装答复（步骤 6 换成 LLM 生成，这里用确定性模板）
-    state.answer = _compose(state)
-
-    # 5) 检测 + 一次重试闭环
-    state = await node_check(state, inspector)
-    while not state.check.passed and state.retry < _MAX_RETRY:
-        state.retry += 1
-        state.answer = _compose(state, retry=True)
-        state = await node_check(state, inspector)
-
-    if not state.check.passed:
-        return BusinessResult(
-            type="REJECTED",
-            draft=state.answer,
-            findings=[_with_clause(v, state.hits) for v in state.check.rule_violations()],
-            violations=[v.to_dict() for v in state.check.violations],
-            sources=[h.source for h in state.hits],
-            citations=[cite(h) for h in state.hits],
-            raw_hits=list(getattr(state, "raw_hits", []) or []),
-            trace={"retry": state.retry, "step_trace": state.step_trace,
-                   "computed": dict(state.computed),
-                   "query_used": state.query},
-        )
-
-    out = BusinessResult(
-        type="RESULT",
-        draft=state.answer,
-        sources=[h.source for h in state.hits],
-        citations=[cite(h) for h in state.hits],
-        raw_hits=list(getattr(state, "raw_hits", []) or []),
-        slots=dict(state.slots),
-        new_slots=_new_slots(state),
-        findings=[v.message for v in state.check.violations if v.level == "WARN"],
-        violations=[v.to_dict() for v in state.check.violations if v.level == "WARN"],
-        trace={"retry": state.retry, "step_trace": state.step_trace,
-               "raw_hits": list(getattr(state, "raw_hits", []) or []),
-               "computed": dict(state.computed),
-               "query_used": state.query},
+    历史上这里有一份「不用 langgraph 的线性实现」，与 run_graph_check
+    逐段重复（节点、重试、RESULT/REJECTED 组装各两份），且行为会分叉。
+    现统一委托图闭环：节点实现（node_compute/node_retrieve/node_check）
+    仍在本文件，图只负责编排，LLM 缺席时 opinion 节点自动回退模板。
+    """
+    return await run_graph_check(
+        query, facts, session_id,
+        tools=tools, inspector=inspector, store=store,
+        auto_ingest=auto_ingest, llm=llm,
     )
-
-    validate_output(out.to_dict())
-    return out
 
 
 # ---------------------------------------------------------------- 步骤6：图入口
@@ -234,25 +186,18 @@ async def run_graph_check(
     from .graph import GraphCtx, build_pipeline
 
     tools = tools or ToolRegistry()
-    inspector = inspector or Inspector()
-    if store is not None:
-        from .tools.spec_search import set_store
-        set_store(store)
-        if store.size == 0:
-            store.ingest_dir()
-    elif auto_ingest:
-        from .tools.spec_search import get_store
-        if get_store().size == 0:
-            get_store().ingest_dir()
+    inspector = inspector or get_inspector()
+    llm = llm if llm is not None else get_llm()
+    _bind_store(store, auto_ingest)
 
     state = AgentState(session_id=session_id, query=query,
                        slots={k: str(v) for k, v in (facts or {}).items() if v not in (None, "")})
 
-    missing = inspector.missing_required(state.slots)
+    missing = bus.missing_required(state.slots)
     if missing:
         state.missing = missing
         return BusinessResult(
-            type="CLARIFY", ask=inspector.ask_for(missing),
+            type="CLARIFY", ask=bus.ask_for(missing),
             slots=dict(state.slots),
             trace={"missing": missing, "step_trace": state.step_trace},
         )
@@ -264,6 +209,7 @@ async def run_graph_check(
         return BusinessResult(
             type="REJECTED", draft=state.answer,
             findings=[_with_clause(v, state.hits) for v in state.check.rule_violations()] if state.check else [],
+            finding_details=build_findings(state),
             violations=[v.to_dict() for v in state.check.violations] if state.check else [],
             sources=[h.source for h in state.hits],
             citations=[cite(h) for h in state.hits],
@@ -279,6 +225,7 @@ async def run_graph_check(
         raw_hits=list(getattr(state, "raw_hits", []) or []),
         slots=dict(state.slots), new_slots=_new_slots(state),
         findings=[v.message for v in state.check.violations if v.level == "WARN"],
+        finding_details=build_findings(state),
         violations=[v.to_dict() for v in state.check.violations if v.level == "WARN"],
         trace={"retry": state.retry, "step_trace": state.step_trace,
                "raw_hits": list(getattr(state, "raw_hits", []) or []),
@@ -343,4 +290,5 @@ def _build_query(state: AgentState) -> str:
     return f"{city}{ptype}绿地率 规范条文要求".strip() or "景观绿地率规范条文"
 
 
-__all__ = ["run_check", "node_compute", "node_retrieve", "node_check"]
+__all__ = ["run_check", "run_graph_check",
+           "node_compute", "node_retrieve", "node_check", "build_findings"]

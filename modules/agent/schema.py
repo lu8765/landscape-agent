@@ -9,7 +9,54 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-from common.types import SpecHit, Violation
+from common.types import Finding, SpecHit, Violation
+
+#: 可机器判定的限值条文：clause_id(纯条号) -> (数值下限, 展示用限值文本, 违规规则号)
+#: 只登记「不应低于 / 应大于」类可数值比较的强条；「不宜 / 宜」类推荐性条文不进表，走 INFO。
+#: 条号比对前须过 norm_clause()（common.types），兼容带规范号的写法。
+#: 口径依据 GB 55014-2021《园林绿化工程项目规范》（2022-01-01 实施，强制性工程建设规范）。
+_RATE_LIMITS: Dict[str, tuple] = {
+    # 居住区绿地率：条文库 2.2.3 原文有「新建居住区绿地率不应低于30%」
+    "2.2.3": (30.0, "不应低于30%", "LR-001"),
+    # 综合公园绿化用地：同条原文「绿化用地面积应大于陆地面积65%」，仅公园类适用（见 LIMIT_SCOPE）
+    # 人均公园绿地 / 道路绿地率：GB 55014 正文未给数值（8.0.2 仅「符合现行有关标准」），
+    # 由规则表 LR-003/LR-004 按其他现行标准判定，不挂 GB 55014 限值。
+}
+
+#: 已废止依据来源：命中的条文只作参考（INFO），不出 PASS/FAIL 判定。
+#: GB 55014-2021 实施后，GB 50420-2007 等相关强制性条文同时废止。
+DEPRECATED_SOURCES: tuple = ("GB50420-2007", "GB 50420-2007")
+
+#: 限值条文的适用项目类型与量纲：clause_id -> (适用类型集合, 量纲)
+#: 用途：避免拿「综合公园绿化占比65%」卡居住区项目，或拿道路指标卡居住区。
+#: 量纲非 "%" 的（如 ㎡/人）不与绿地率混比，走 INFO 提示补充资料。
+LIMIT_SCOPE: Dict[str, tuple] = {
+    "2.2.3": ({"居住区", "住宅", "小区", "商业办公", "商业"}, "%"),
+    "2.1.4(+2.1.5)": ({"居住区", "住宅", "小区"}, "㎡/人"),
+    "2.2.3": ({"公园", "综合公园", "公园用地"}, "%"),
+    "8.0.2": ({"道路绿地", "道路"}, "%"),
+}
+
+
+def scope_ok(clause_id: str, project_type: str) -> bool:
+    """条文是否适用于该项目类型。未登记适用类型的条文一律放行。"""
+    scope = LIMIT_SCOPE.get(str(clause_id or "").strip())
+    if not scope or not scope[0]:
+        return True
+    pt = str(project_type or "").strip()
+    return any(t in pt or pt in t for t in scope[0])
+
+
+def limit_unit(clause_id: str) -> str:
+    """条文的量纲；未登记返回空串。"""
+    scope = LIMIT_SCOPE.get(str(clause_id or "").strip())
+    return scope[1] if scope else ""
+
+
+def is_deprecated(source: str) -> bool:
+    """判断条文来源是否为已废止标准。"""
+    s = str(source or "")
+    return any(d in s for d in DEPRECATED_SOURCES)
 
 
 @dataclass
@@ -101,7 +148,11 @@ class BusinessResult:
     citations: List[str] = field(default_factory=list)
     slots: Dict[str, str] = field(default_factory=dict)
     new_slots: Dict[str, str] = field(default_factory=dict)
+    #: 字符串口径的逐条依据。历史口径，既有测试按子串断言，保持 List[str] 不动。
     findings: List[str] = field(default_factory=list)
+    #: 结构化逐条依据（PASS/FAIL/WARN/INFO 全覆盖），合规场景也非空。
+    #: 与 findings 同源：_build_findings 同时产出两者。
+    finding_details: List[Finding] = field(default_factory=list)
     violations: List[Dict[str, Any]] = field(default_factory=list)
     raw_hits: List[Dict[str, Any]] = field(default_factory=list)
     trace: Dict[str, Any] = field(default_factory=dict)
@@ -115,7 +166,9 @@ class BusinessResult:
             "type": self.type, "draft": self.draft, "ask": self.ask,
             "sources": self.sources, "citations": self.citations,
             "slots": self.slots, "new_slots": self.new_slots,
-            "findings": self.findings, "violations": self.violations,
+            "findings": self.findings,
+            "finding_details": [f.to_dict() for f in self.finding_details],
+            "violations": self.violations,
             "raw_hits": self.raw_hits,
             "trace": self.trace,
         }

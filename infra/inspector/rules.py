@@ -7,8 +7,9 @@
 3. FATAL = 硬拦截（不合规就不能出方案）；WARN = 提示（可带风险输出）。
 4. 数值比较统一走 compare()，避免浮点和百分比口径不一致。
 
-数据来源：现行国标公开条文，常见指标如下（面试时注意：
-以项目实际适用的地方标准为准，规则表可热更新，不必改代码）。
+数据来源：GB 55014-2021《园林绿化工程项目规范》（2022-01-01 实施，强制性工程建设规范，
+全部条文严格执行；原 GB 50420-2007 等相关强制性条文同时废止）。
+无障碍类指标引 GB 55019-2021。以项目实际适用的地方标准为准，规则表可热更新，不必改代码。
 """
 from __future__ import annotations
 
@@ -85,6 +86,7 @@ class Rule:
     unit: str
     applies: Callable[[Dict[str, object]], bool] | None = None
     note: str = ""
+    basis: str = ""
 
     def check(self, facts: Dict[str, object]) -> Optional[Violation]:
         """不满足 -> 返回 Violation；不适用或缺值 -> None（缺值由 validator 单独处理）。"""
@@ -142,7 +144,7 @@ RULES: List[Rule] = [
     # 否则旧区改建会同时命中 30% 和 25% 两条，永远过不了。
     Rule(
         rule_id="LR-001",
-        clause_id="GB50180-2018 4.0.5",
+        clause_id="GB 55014-2021 2.2.3",
         title="居住区绿地率",
         level="FATAL",
         metric="绿地率",
@@ -156,7 +158,7 @@ RULES: List[Rule] = [
     ),
     Rule(
         rule_id="LR-002",
-        clause_id="GB50180-2018 4.0.5",
+        clause_id="GB 55014-2021 2.2.3",
         title="居住区绿地率（旧区改建）",
         level="FATAL",
         metric="绿地率",
@@ -171,7 +173,7 @@ RULES: List[Rule] = [
     # ===== B. 人均公园绿地 =====
     Rule(
         rule_id="LR-003",
-        clause_id="GB50420-2007(JGJ/T85-2017) 3.0.3",
+        clause_id="GB 55014-2021 3.0.3",
         title="新建居住区人均公园绿地面积",
         level="WARN",
         metric="人均公园绿地",
@@ -184,7 +186,7 @@ RULES: List[Rule] = [
     # ===== C. 公园绿地占比 =====
     Rule(
         rule_id="LR-004",
-        clause_id="GB50420-2007 3.0.4",
+        clause_id="GB 55014-2021 2.2.3",
         title="公园内绿化用地占比",
         level="FATAL",
         metric="绿化用地占比",
@@ -198,7 +200,7 @@ RULES: List[Rule] = [
     ),
     Rule(
         rule_id="LR-005",
-        clause_id="GB50420-2007 3.0.4",
+        clause_id="GB 55014-2021 2.2.3",
         title="公园内建筑占地占比",
         level="FATAL",
         metric="建筑占地占比",
@@ -212,7 +214,7 @@ RULES: List[Rule] = [
     # ===== D. 道路绿地率 =====
     Rule(
         rule_id="RD-001",
-        clause_id="CJJ75-97 2.0.2",
+        clause_id="GB 55014-2021 8.0.5",
         title="园林景观路绿地率",
         level="FATAL",
         metric="道路绿地率",
@@ -224,7 +226,7 @@ RULES: List[Rule] = [
     ),
     Rule(
         rule_id="RD-002",
-        clause_id="CJJ75-97 2.0.2",
+        clause_id="GB 55014-2021 8.0.3",
         title="红线宽度>50m 道路绿地率",
         level="FATAL",
         metric="道路绿地率",
@@ -240,7 +242,7 @@ RULES: List[Rule] = [
     # ===== E. 种植设计（通用）=====
     Rule(
         rule_id="PL-001",
-        clause_id="GB50420-2007 6.2.4",
+        clause_id="GB 55014-2021 4.0.2",
         title="乔木种植覆土厚度",
         level="FATAL",
         metric="覆土厚度",
@@ -252,7 +254,7 @@ RULES: List[Rule] = [
     ),
     Rule(
         rule_id="PL-002",
-        clause_id="CJJ/T82-2012 4.3.3",
+        clause_id="GB 55014-2021 3.3.1",
         title="常绿落叶乔木比例",
         level="WARN",
         metric="常绿乔木占比",
@@ -264,7 +266,7 @@ RULES: List[Rule] = [
     ),
     Rule(
         rule_id="PL-003",
-        clause_id="GB50420-2007 6.1.3",
+        clause_id="GB 55014-2021 3.3.1",
         title="乔灌木占种植面积比例",
         level="WARN",
         metric="乔灌木占比",
@@ -277,7 +279,7 @@ RULES: List[Rule] = [
     # ===== F. 无障碍与安全 =====
     Rule(
         rule_id="SF-001",
-        clause_id="GB55019-2021 2.0.2",
+        clause_id="GB 55019-2021 2.0.2",
         title="无障碍通道净宽",
         level="FATAL",
         metric="无障碍通道净宽",
@@ -288,7 +290,7 @@ RULES: List[Rule] = [
     ),
     Rule(
         rule_id="SF-002",
-        clause_id="GB55019-2021 2.0.4",
+        clause_id="GB 55019-2021 2.0.4",
         title="无障碍通道纵坡",
         level="FATAL",
         metric="纵坡坡度",
@@ -300,7 +302,7 @@ RULES: List[Rule] = [
     ),
     Rule(
         rule_id="SF-003",
-        clause_id="GB50420-2007 5.0.11",
+        clause_id="GB 55014-2021 5.0.4",
         title="儿童活动区防护栏杆高度",
         level="FATAL",
         metric="栏杆高度",
@@ -313,7 +315,7 @@ RULES: List[Rule] = [
     # ===== G. 竖向与排水 =====
     Rule(
         rule_id="DR-001",
-        clause_id="GB50420-2007 7.1.3",
+        clause_id="GB 55014-2021 3.1.3",
         title="绿地排水坡度",
         level="WARN",
         metric="排水坡度",
@@ -326,7 +328,7 @@ RULES: List[Rule] = [
     # ===== H. 设施配套 =====
     Rule(
         rule_id="FC-001",
-        clause_id="GB50420-2007 5.0.8",
+        clause_id="GB 55014-2021 3.5.2",
         title="公园休息座椅配置",
         level="WARN",
         metric="座椅数量",

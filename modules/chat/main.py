@@ -4,7 +4,8 @@
                  -> modules/*（业务实现）
                  -> infra/*（双中台）
 
-会话槽位生命周期：load_slots -> merge_slots -> run_check -> commit_slots -> conv.save_state()
+会话槽位生命周期：kept_slots 为唯一事实源；写入唯一出口 conv.accumulate_slots
+（router.dispatch 内已落盘），CLI 与 API 共用本文件的 handle()。
   1. state["kept_slots"] 一次请求只写一次（commit 时）
   2. 话题切换 -> 旧槽位作废；参数化追问（"那改成2200呢"）保留历史
   3. 只有 RESULT / REJECTED 落槽位
@@ -18,9 +19,10 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 from common.config import get_settings
 from common.logger import info
 from core.router import DispatchContext, RouteDecision, dispatch, extract_slots
-from modules.agent.service import run_check
+from modules.agent.service import run_graph_check
 from modules.agent.tools import ToolRegistry
 from modules.chat.service import chat_reply
+from api.deps import get_deps
 from modules.conversation import service as conv
 
 from infra.llm.client import build_llm
@@ -49,11 +51,6 @@ _TOPICS: Dict[str, Tuple[str, ...]] = {
 # 本轮数值兜底抽取（"那绿地面积改成 2200㎡ 呢" 这类追问）
 _TURN_NUM = re.compile(
     r"(绿地面积|绿化面积|用地面积|总面积|绿地率)\D{0,6}(\d+(?:\.\d+)?)")
-_NUM_KEY = {
-    "绿地面积": "green_area", "绿化面积": "green_area",
-    "用地面积": "total_area", "总面积": "total_area",
-    "绿地率": "green_rate",
-}
 
 
 # ---------------------------------------------------------------- 工具返回值适配
@@ -176,24 +173,22 @@ async def _business(dec: RouteDecision, state: dict,
 
     old_slots = load_slots(state)
     facts = merge_slots(old_slots, dec, text)
+    # 跨轮累积值（含 green_area/total_area）一律以会话态为准
+    facts.update({k: v for k, v in old_slots.items() if v not in (None, "")})
 
     # 本轮提到的数值覆盖历史；没提到的（如追问轮的总面积）保留历史值
-    for name, val in _TURN_NUM.findall(text):
-        facts[_NUM_KEY[name]] = val
-    if not facts.get("project_type"):
-        m = re.search(r"(居住区|住宅|小区|公园|广场)", text)
-        if m:
-            facts["project_type"] = m.group(1)
-
+        
     q = text
-    info("dbg_facts", q=q[:36],
+    info("biz_facts", q=q[:36],
          ga=facts.get("green_area"), ta=facts.get("total_area"))
 
-    result = await run_check(
+    result = await run_graph_check(
         query=q,
         facts=facts,
         session_id=str(state.get("session_id") or "default"),
         tools=_REGISTRY,
+        inspector=get_deps().inspector,
+        llm=_LLM,
     )
     out = dict(result.to_dict())
 
@@ -245,7 +240,12 @@ async def handle(session_id: str, text: str, industry: str = "landscape",
     )
 
     pending = out.pop("_slots_to_commit", None)
-    state["kept_slots"] = _clean(pending) if pending is not None else load_slots(state)
+    # 槽位累积的唯一出口是 conv.accumulate_slots（router.dispatch 内已落盘），
+    # 这里只把「会话态实际内容」同步回 state，绝不按白名单裁剪或覆盖。
+    # 槽位累积的唯一出口是 conv.accumulate_slots（内部已落盘）。
+    # 注意：不能再 conv.save_state(session_id, state) —— state 可能是
+    # store 缓存的旧对象，整存会覆盖掉 accumulate/bump 的结果。
+    fresh = conv.accumulate_slots(session_id, pending)
 
     if out.get("type") == "CLARIFY":
         n = conv.bump_clarify(session_id)
@@ -257,7 +257,7 @@ async def handle(session_id: str, text: str, industry: str = "landscape",
     else:
         conv.reset_clarify(session_id)
 
-    conv.save_state(session_id, state)
+    out["slots"] = dict(conv.get_state(session_id).get("kept_slots") or {})
     info("request_done", session=session_id, type=out.get("type"),
          slots=sorted((state["kept_slots"] or {}).keys()))
     return out

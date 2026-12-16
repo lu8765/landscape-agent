@@ -55,10 +55,23 @@ class PostgresSettings(BaseSettings):
 
     vector_backend: str = "local"
 
+    #: 限流：窗口秒数 / 单进程窗口内最大请求数。健康检查与文档不计入。
+    rate_limit_window: int = 60
+    rate_limit_max: int = 120
+
+    #: 会话/图快照后端：memory（默认，零依赖）| postgres（LangGraph checkpointer）
+    #: 与 vector_backend 解耦——向量检索可本地、快照可落库，互不绑定。
+    session_backend: str = "memory"
+
     @property
     def use_pgvector(self) -> bool:
         """是否走 pgvector；False 时用本地降级后端。"""
         return self.vector_backend.lower() == "pgvector"
+
+    @property
+    def use_pg_session(self) -> bool:
+        """是否把 LangGraph 图快照落到 PostgreSQL。"""
+        return self.session_backend.lower() == "postgres"
 
     @property
     def dsn(self) -> str:
@@ -89,12 +102,11 @@ class RetrievalSettings(BaseSettings):
 
     top_k: int = 5
     # 低于该相似度视为「库里没有」，宁可承认不知道也不硬凑
-    rerank_min_score: float = 0.35
+    # 低于该相似度视为「库里没有」（弱命中只打 retrieval_weak，不参与判定）
+    rerank_min_score: float = 0.40
     # 混合检索权重：向量 + 关键词（BM25 近似）
     vector_weight: float = 0.7
     keyword_weight: float = 0.3
-    # 低于此分打 retrieval_weak
-    rerank_min_score: float = 0.40
 
 
 

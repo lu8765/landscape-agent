@@ -14,7 +14,7 @@ class Reranker:
                          or os.getenv("DASHSCOPE_API_KEY", "")
         self.base_url  = (base_url or cfg.base_url
                          or os.getenv("RERANK_BASE_URL")
-                         ).rstrip("/")
+                         or "").rstrip("/")
         self.model     = model or cfg.model or "qwen3-rerank"
         self.top_n     = int(top_n or cfg.top_n or 5)
         self.timeout   = 30
@@ -23,6 +23,9 @@ class Reranker:
                top_n: int | None = None) -> List[Tuple[int, float]]:
         """返回 [(原下标, 相关度)]，已按分数降序。失败返回 [] 让调用方退回粗排。"""
         if not self.enabled or not docs:
+            return []
+        # 未配置可用地址时直接退回粗排，不打无效请求、不刷告警
+        if not self.base_url or self.base_url.startswith("/"):
             return []
         n = top_n or self.top_n
         url = f"{self.base_url}/reranks"

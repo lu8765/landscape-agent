@@ -12,6 +12,26 @@
     >= high  按分类结果直接走
     >= mid   疑似业务但信息不足 → 降级 CLARIFY（宁可多问一句，不可乱答）
     <  mid   不明 → CLARIFY
+
+────────────────────────────────────────────────────────────
+【槽位抽取的唯一口径】extract_slots()
+
+    全项目「文本 → 槽位」只允许走这里。api/routes/chat.py、main.py、
+    CLI 一律不得再写第二套数值正则（历史上 _TURN_NUM/_NUM_KEY/
+    _clean_facts 三套重复实现，下标错位会把 green_area/total_area
+    绑反，已整体删除）。
+
+    调用方「显式给定」的事实不进文本抽取，走
+    modules.conversation.service.merge_facts(session_id, facts)
+    落 kept_slots；router 只读 kept_slots，不感知 facts 参数。
+
+【匹配顺序（不可调整）】
+    1. RE_RATE_AB 必须最先：绿地率1800/6000 → 两个面积，绝不产 green_rate
+    2. 面积：前置量词 → 特殊前置（地1800㎡）→ 后置量词
+    3. 率：仅认带 %（含全角％），无 % 的数字一律不当率（避免量纲错配）
+    4. 抽面积前先 _strip_type_noise：删掉项目类型命中片段里的「绿/化」
+       （道路绿地→道路地），否则「道路绿地」的「绿地」会被当成面积量词
+────────────────────────────────────────────────────────────
 """
 from __future__ import annotations
 
@@ -76,13 +96,49 @@ RE_BUSINESS = re.compile(
 # 闲聊信号
 RE_CHAT = re.compile(r"^(你好|您好|hi|hello|在吗|谢谢|辛苦了|拜拜|再见)", re.I)
 
-# 槽位抽取：从一句话里把能确定的信息先捞出来（规则版 NER，步骤 5 换 LLM）
-RE_PROJECT_TYPE = re.compile(r"(居住区|住宅|小区|公园|道路绿地|道路|商业办公|商业|广场)")
+# ---------------------------------------------------------------- 槽位词表
+# 项目类型：长词在前（道路绿地 必须先于 道路/绿地），否则「道路绿地」会被拆
+_TYPE_PATS = ["道路绿地", "居住区", "住宅", "小区", "公园绿地", "公园用地",
+              "公园", "道路", "商业办公", "商业", "广场"]
+RE_PROJECT_TYPE = re.compile("(" + "|".join(_TYPE_PATS) + ")")
+
+_NUM = r"(\d+(?:\.\d+)?)"
+# 单位：长词在前（平方米 必须先于 平方/平），交替从左到右优先
+_UNIT = r"(?:㎡|平方米|平米|平方|m2|M2|平|亩|公顷)"
+_SEP = r"[:：=＝是为]?"
+# 率与数字之间允许夹比较词：绿地率不应低于30%
+_RATE_GAP = (r"(?:\s*[:：=＝是为]?\s*(?:不应低于|不得低于|不低于|不宜低于|"
+             r"小于|大于|低于|高于|≥|<=?|>=?)?\s*)?")
+
+# 面积：前置量词（绿地面积1800㎡）；「面积」兜底只配后置数字+单位
+# 注意：裸「面积」不放这里，放 RE_TOTAL_PRE 末尾——
+# 追问轮「用地面积6000㎡」这种写法的主体是用地，放这里会把 6000 绑成 green_area
+RE_AREA_PRE = re.compile(rf"(?:绿地总面积|绿化总面积|绿地面积|绿化面积)"
+                         rf"\s*{_SEP}?\s*{_NUM}\s*{_UNIT}?")
+# 特殊前置：项目类型删「绿/化」后，「道路绿地1800㎡」→「道路地1800㎡」
+RE_AREA_PRE2 = re.compile(rf"地\s*{_NUM}\s*{_UNIT}")
+# 后置量词：1800㎡绿地
+RE_AREA_POST = re.compile(rf"{_NUM}\s*{_UNIT}\s*(?:的)?\s*(?:绿地|绿化)")
+
+RE_TOTAL_PRE = re.compile(rf"(?:用地总面积|总用地面积|总占地面积|占地面积|总用地|用地面积|总面积)"
+                          rf"\s*{_SEP}?\s*{_NUM}(?!\s*(?:%|％))\s*{_UNIT}?")
+# 用地/占地 + 裸「面积」：用地总面积、用地面积6000㎡（裸面积已被 RE_TOTAL_PRE 排除）
+RE_TOTAL_PRE3 = re.compile(rf"(?:用地|占地)\s*(?:的)?\s*(?:总)?\s*面积\s*{_SEP}?\s*{_NUM}(?!\s*(?:%|％))\s*{_UNIT}?")
+
+RE_TOTAL_PRE2 = re.compile(rf"(?:总用地|总占地|用地)\s*{_NUM}\s*{_UNIT}?")
+# 后置量词：6000㎡用地
+RE_TOTAL_POST = re.compile(rf"{_NUM}\s*{_UNIT}\s*(?:的)?\s*(?:用地|占地)")
+
+# 率：仅认带 %（含全角％）的写法，避免把面积数字当成率
+RE_RATE = re.compile(rf"(?:绿地率|绿化率){_RATE_GAP}{_NUM}\s*(?:%|％)")
+# A/B 写法：绿地率1800/6000 → 两个面积，不产率（必须最先匹配）
+RE_RATE_AB = re.compile(rf"(?:绿地率|绿化率)\s*{_SEP}?\s*{_NUM}\s*{_UNIT}?"
+                        rf"\s*[/／]\s*{_NUM}\s*{_UNIT}?")
+
+RE_REBUILD = re.compile(r"(旧区改建|改造|更新|改建)")
 RE_CITY_SUFFIX = re.compile(r"([\u4e00-\u9fa5]{2,6}?)\s*(?:市|地区)")
 RE_PROVINCE = re.compile(r"([\u4e00-\u9fa5]{2,6}?)\s*(?:省|自治区)")
-RE_AREA = re.compile(r"(绿地面积|绿化面积)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*(㎡|平方米|m2|平米)?")
-RE_TOTAL = re.compile(r"(用地面积|总面积|用地总面积)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*(㎡|平方米|m2|平米)?")
-RE_RATE = re.compile(r"(绿地率|绿化率)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*%?")
+
 
 def _match_city(text: str) -> str | None:
     """候选 + 词表验真；查不到返回 None，绝不臆造地名。"""
@@ -99,29 +155,71 @@ def _match_city(text: str) -> str | None:
     return None
 
 
+def _strip_type_noise(text: str) -> str:
+    """删掉项目类型命中片段里的「绿/化」，避免类型词被当成面积量词。
+
+    道路绿地 → 道路地；公园绿地 → 公园地。
+    居住区 / 小区 / 广场 不含「绿化」，不受影响；
+    「用地」「总面积」不在类型词表内，不会被误伤。
+    """
+    if not text:
+        return text
+    out = list(text)
+    for pat in _TYPE_PATS:
+        for m in re.finditer(pat, text):
+            for i in range(m.start(), m.end()):
+                if text[i] in "绿化":
+                    out[i] = ""
+    return "".join(out)
+
+
+def _m_num_taken(slots, rx, probe) -> bool:
+    """rx 在 probe 中首个匹配的数字是否已被某槽位占用。"""
+    m = rx.search(probe)
+    return bool(m) and any(m.group(1) == v for v in slots.values())
+
+
 def extract_slots(text: str) -> Dict[str, str]:
+    """文本 → 槽位。全项目唯一实现；顺序约定见模块 docstring。"""
+    raw = (text or "").strip()
     slots: Dict[str, str] = {}
-    m = RE_PROJECT_TYPE.search(text)
+
+    m = RE_PROJECT_TYPE.search(raw)
     if m:
         slots["project_type"] = m.group(1)
 
-    city = _match_city(text)
+    city = _match_city(raw)
     if city:
         slots["city"] = city
 
-    m = RE_AREA.search(text)
-    if m:
-        slots["green_area"] = m.group(2)
+    # 类型词里的「绿化」会污染面积量词，先剔除再抽数值
+    probe = _strip_type_noise(raw)
 
-    m = RE_TOTAL.search(text)
+    # 1) A/B 写法最优先：两个面积，绝不产 green_rate
+    m = RE_RATE_AB.search(probe)
     if m:
+        slots["green_area"] = m.group(1)
         slots["total_area"] = m.group(2)
+    else:
+        # 2) 面积/用地：按量词在句中出现顺序依次匹配（先到先得）。
+        #    每组量词仍从头搜，但分组之间有先后：
+        #    「绿地面积…用地总面积…」→ 先面积后用地；
+        #    「用地6000㎡，绿地1800㎡」→ 用地量词先出现，先归 total_area
+        for _key, _rx in (("green_area", RE_AREA_PRE), ("total_area", RE_TOTAL_PRE), ("total_area", RE_TOTAL_PRE3),
+                          ("green_area", RE_AREA_PRE2), ("total_area", RE_TOTAL_PRE2),
+                          ("green_area", RE_AREA_POST), ("total_area", RE_TOTAL_POST)):
+            # 同一个数字已归给另一个槽位（如 1800 已是绿地面积），不再重复认领
+            if _key in slots or _m_num_taken(slots, _rx, probe):
+                continue
+            _mm = _rx.search(probe)
+            if _mm:
+                slots[_key] = _mm.group(1)
+        # 3) 率：仅认带 %
+        m = RE_RATE.search(probe)
+        if m:
+            slots["green_rate"] = m.group(1)
 
-    m = RE_RATE.search(text)
-    if m:
-        slots["green_rate"] = m.group(2)
-
-    if re.search(r"(旧区改建|改造|更新|改建)", text):
+    if RE_REBUILD.search(raw):
         slots["is_rebuild"] = "是"
     return slots
 
@@ -155,7 +253,7 @@ def route(text: str, session_state: Optional[dict] = None,
         return RouteDecision(route="CHAT", confidence=0.9,
                              reason="闲聊信号词", intent=raw, industry=industry)
 
-    # 3) 业务判定
+    # 3) 业务判定：文本槽位 + 会话已确认槽位（facts 由 API 层 merge_facts 落库）
     slots = extract_slots(raw)
     kept = dict((session_state or {}).get("kept_slots", {}))
     kept.update(slots)
@@ -198,10 +296,10 @@ async def dispatch(text: str, session_state: Optional[dict] = None,
                     reason=dec.reason, mode=dec.mode, command=dec.command)
 
     if session_state is not None:
-        session_state["kept_slots"] = {
-            **(session_state.get("kept_slots") or {}),
-            **{k: v for k, v in (dec.kept_slots or {}).items() if v not in (None, "")}
-        }
+        from modules.conversation.service import accumulate_slots
+        session_state["kept_slots"] = accumulate_slots(
+            session_state.get("session_id") or "default", dec.kept_slots)
+#
 
     if dec.route == "COMMAND":
         if dec.command == "help":

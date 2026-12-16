@@ -15,8 +15,8 @@ def test_top5_contains_expected_clause(store, query, expect_clause):
 
 def test_clause_number_query_ranks_first(store):
     """问条号时，条号精确匹配必须排第一（这是合规场景的硬要求）。"""
-    hits = store.search("3.0.2", top_k=3)
-    assert hits[0].clause_id == "3.0.2"
+    hits = store.search("2.2.3", top_k=3)
+    assert hits[0].clause_id == "2.2.3"
 
 
 def test_threshold_rejects_when_nothing_relevant(store):

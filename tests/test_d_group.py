@@ -66,7 +66,7 @@ class StubCalculator(BaseTool):
 
 
 class StubSpecSearch(BaseTool):
-    """检索桩：返回固定的 3.0.2 条文，避免测试依赖向量库内容。"""
+    """检索桩：返回固定的 2.2.3 条文，避免测试依赖向量库内容。"""
 
     name = "spec_search"
     description = "D组测试桩：规范检索"
@@ -74,10 +74,10 @@ class StubSpecSearch(BaseTool):
 
     def __init__(self, hits: Optional[List[Dict[str, Any]]] = None) -> None:
         self.hits = hits if hits is not None else [{
-            "clause_id": "3.0.2",
+            "clause_id": "2.2.3",
             "title": "绿地率",
             "content": "新建居住区绿地率不应低于30%，旧区改建不宜低于25%。",
-            "source": "GB50420-2007 城市绿地设计规范（样例）",
+            "source": "GB 55014-2021 园林绿化工程项目规范（内置）",
             "score": 0.97,
         }]
         self.queries: List[str] = []
@@ -101,8 +101,8 @@ class FakeLLM:
 
 
 GOOD_OPINION = (
-    "**结论：** 绿地率 30.0%，满足新建居住区绿地率不应低于 30% 的要求。\n\n"
-    "**依据：**《GB50420-2007 城市绿地设计规范（样例）》第 3.0.2 条："
+    "**结论：** 绿地率 30.0%，满足新建居住区绿地率不应低于30%的要求。\n\n"
+    "**依据：**《GB 55014-2021》第2.2.3条："
     "新建居住区绿地率不应低于 30%。\n\n**建议：**补充乔灌木种植面积明细。"
 )
 
@@ -178,7 +178,7 @@ async def test_run_graph_node_order():
     assert trace.count("opinion") == 1
     assert trace.index("calc") < trace.index("check") < trace.index("opinion")
     assert st.computed.get("value") == 30.0
-    assert st.hits and st.hits[0].clause_id == "3.0.2"
+    assert st.hits and st.hits[0].clause_id == "2.2.3"
     assert st.raw_hits and isinstance(st.raw_hits[0], dict)
 
 
@@ -230,7 +230,7 @@ async def test_run_graph_check_clarifies_when_missing_facts():
 
 async def test_retry_path_when_opinion_fails_traceability(monkeypatch):
     """意见引用编造条号 → 输出体检不过 → 回退模板重试一次，trace 留 retry。"""
-    bad = FakeLLM("依据《GB50420-2007》第 9.9.9 条，本项目合规。")
+    bad = FakeLLM("依据《GB 55014-2021》第 9.9.9 条，本项目合规。")
     st = await run_graph(_state(), _ctx(llm=bad))
     # 幻觉被拦 → 回退确定性模板（answer 不含编造条号）；
     # 模板同样能过输出体检，所以不会触发 retry 分支，retry 保持 0
@@ -285,7 +285,7 @@ async def test_opinion_uses_llm_when_valid():
 async def test_opinion_falls_back_when_hallucinated():
     """LLM 编造条号 → 校验拦截 → 回退确定性模板。"""
     st = await run_graph(_state(), _ctx(llm=FakeLLM(
-        "依据《GB50420-2007》第 5.5.5 条，绿地率应不低于 40%。")))
+        "依据《GB 55014-2021》第 5.5.5 条，绿地率应不低于 40%。")))
     assert "opinion:template" in st.step_trace
     assert "5.5.5" not in st.answer
 
@@ -302,8 +302,8 @@ async def test_validate_output_returns_list():
 
 
 @pytest.mark.parametrize("bad", [
-    "依据《GB50420-2007》第 5.5.5 条，本项目合规。",
-    "依据《JGJ999-2099》第 3.0.2 条，本项目合规。",
+    "依据《GB 55014-2021》第 5.5.5 条，本项目合规。",
+    "依据《JGJ999-2099》第 2.2.3 条，本项目合规。",
     "规范要求绿地率不应低于 45%，本项目达标。",
     "材料未提供条文正文，无法判断。",
 ])
@@ -324,7 +324,7 @@ async def test_prompt_carries_clause_and_result():
     await _draft.llm_opinion("居住区绿地率", _HITS, {"value": 30.0, "unit": "%"},
                              [], fake)
     user = fake.calls[0][1]
-    assert "3.0.2" in user
+    assert "2.2.3" in user
     assert "【规范条文】" in user
     assert "【计算结果】" in user
 
@@ -349,9 +349,9 @@ class _RealCheck:
 
 
 _HITS: List[Dict[str, Any]] = [
-    {"clause_id": "3.0.2", "title": "绿地率",
+    {"clause_id": "2.2.3", "title": "绿地率",
      "content": "新建居住区绿地率不应低于30%，旧区改建不宜低于25%。",
-     "source": "《GB50420-2007 城市绿地设计规范（样例）》",
+     "source": "《GB 55014-2021 园林绿化工程项目规范（内置）》",
      "kind": "rerank", "score": 0.97},
 ]
 

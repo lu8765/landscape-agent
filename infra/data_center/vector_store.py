@@ -6,7 +6,7 @@
    没装则自动降级到本地 JSON + numpy 余弦，保证 Windows 上没编译好 C++
    也能把 1-4 步完整跑通。接口完全一致，切换不改业务代码。
 2. **混合检索**：向量召回（语义）+ BM25 式关键词召回（条号、专有名词，
-   如 "3.0.2"、"覆土厚度" 这类向量容易漏的）。 dense 与 sparse 分数各自
+   如 "2.2.3"、"覆土厚度" 这类向量容易漏的）。 dense 与 sparse 分数各自
    归一化后加权，条号命中给强加成 —— 用户问条号时必须是精确优先。
 3. **幂等落库**：doc_id = md5(source+clause_id+content)，重复导入不会膨胀。
 4. **拒答阈值**：最高分低于 min_score 时返回空，宁可承认不知道也不硬凑，
@@ -523,7 +523,7 @@ def main() -> None:
     with timed("ingest"):
         added = store.ingest_dir(target)
     print(f"[建库完成] 新增 {added} 条，库内共 {store.size} 条，后端={store.backend_name}")
-    for q in ["居住区绿地率最低要求", "3.0.2", "乔木覆土厚度", "无障碍坡道坡度"]:
+    for q in ["居住区绿地率最低要求", "2.2.3", "乔木覆土厚度", "无障碍坡道坡度"]:
         hits = store.search(q, top_k=3)
         print(f"\nQ: {q}")
         for h in hits:

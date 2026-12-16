@@ -33,6 +33,25 @@ def merge_slots(session_id: str, new_slots: Optional[Dict[str, str]]) -> dict:
     return st
 
 
+def merge_facts(session_id: str, facts: Optional[Dict[str, Any]]) -> dict:
+    """合并调用方显式给定的结构化事实（API req.facts）。
+
+    与 merge_slots 的区别，别混用：
+        merge_slots —— 业务执行后回写「新确认」的槽位（执行核/模型产出）
+        merge_facts —— 调用方「显式给定」的事实（强类型来源，优先于文本猜测）
+
+    两者都落 kept_slots；router 只读 kept_slots，不感知 facts 形参。
+    值统一 str() 归一化，与 kept_slots 全 string 的口径一致。
+    """
+    if not facts:
+        return get_state(session_id)
+    clean = {k: str(v).strip() for k, v in dict(facts).items()
+             if v not in (None, "") and str(v).strip()}
+    if not clean:
+        return get_state(session_id)
+    return merge_slots(session_id, clean)
+
+
 def bump_clarify(session_id: str) -> int:
     from common.config import get_settings
     st = get_state(session_id)
@@ -41,6 +60,24 @@ def bump_clarify(session_id: str) -> int:
         st["clarify_round"] = get_settings().app.clarify_max_round
     save_state(session_id, st)
     return st["clarify_round"]
+
+def accumulate_slots(session_id: str, slots: Optional[Dict[str, Any]]) -> dict:
+    """把本轮确认的槽位累积进会话态（只增不删），返回最新 kept_slots。
+
+    CLARIFY 轮也要落：用户分轮给出的信息（先绿地面积、后用地面积）
+    必须在后续轮次可见，否则会重复反问已给出的内容。
+    """
+    st = get_state(session_id)
+    kept = st.setdefault("kept_slots", {})
+    q = (slots or {}).get("query")
+    if q:
+        # 话题切换判断依赖 query 历史，query 一并保留（覆盖式更新）
+        kept["query"] = str(q)
+    for k, v in (slots or {}).items():
+        if v not in (None, ""):
+            kept[k] = str(v)
+    save_state(session_id, st)
+    return dict(kept)
 
 
 def reset_clarify(session_id: str) -> None:

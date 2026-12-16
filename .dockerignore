@@ -1,0 +1,16 @@
+.git
+__pycache__/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+data/sessions/*.json
+data/pg/
+*.log
+.env
+docs/architecture.png
+build/
+dist/
+*.egg-info/

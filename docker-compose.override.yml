@@ -1,0 +1,8 @@
+# 本地开发覆盖：代码热挂载 + 会话走文件（docker compose up 自动合并）
+services:
+  app:
+    environment:
+      - APP_ENV=dev
+      - SESSION_BACKEND=memory
+    volumes:
+      - ./:/app

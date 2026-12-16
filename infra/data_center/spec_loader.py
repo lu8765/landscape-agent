@@ -1,12 +1,12 @@
 """步骤 3：规范 PDF/TXT → 条文级切片。
 
 为什么必须「条文级」而不是固定 500 字切：
-    规范的最小语义单元是「条」。一条 3.0.2 就是一条规则，
-    按字数硬切会把「3.0.2 绿地率…」切成两半，检索命中了也答不准，
+    规范的最小语义单元是「条」。一条 2.2.3 就是一条规则，
+    按字数硬切会把「2.2.3 绿地率…」切成两半，检索命中了也答不准，
     而且引用时给不出条号 —— 这在合规场景等于不可用。
 
 切分策略（按优先级）
-    1. 条码行：  ^3.0.2  绿地率应符合下列规定：
+    1. 条码行：  ^2.2.3  绿地率应符合下列规定：
     2. 章/节标题： ^3  绿地控制   /   ^3.1  一般规定
     3. 附录 / 条文说明： 用「附录A」「条文说明」切大段
     每条 chunk 携带：clause_id / title / content / page / source
@@ -22,7 +22,7 @@ from common.logger import info, warning
 
 # ---------------------------------------------------------------- 正则
 
-# "3.0.2" / "3.2.1-1" / "附录A.0.1"
+# "2.2.3" / "3.2.1-1" / "附录A.0.1"
 RE_CLAUSE = re.compile(
     r"^\s*(?P<num>(?:附录\s*[A-Z]\s*)?\d+(?:\.\d+){1,4}(?:-\d+)?)\s*[、．.]?\s*(?P<body>.*)$"
 )
@@ -30,7 +30,7 @@ RE_CLAUSE = re.compile(
 RE_CHAPTER = re.compile(r"^\s*(\d{1,2})\s{1,}([^\d\s].{1,30})$")
 # 节标题： "3.1 一般规定"
 RE_SECTION = re.compile(r"^\s*(\d{1,2}\.\d{1,2})\s+([^\d\s].{1,30})$")
-# 标准号：GB 50420-2007 / GB50180-2018 / CJJ/T 82-2012
+# 标准号：GB 55014-2021（现行强制性工程建设规范）/ GB 55019-2021（无障碍）
 RE_STD = re.compile(r"\b((?:GB|JGJ|CJJ|DB|SL|NY)\s?/?\s?[A-Z]{0,4}\s?\d{3,5}\s?[-—]\s?\d{2,4})\b")
 # 页/行噪声
 RE_PAGE_NOISE = re.compile(r"^\s*(?:第?\s*\d+\s*页|\d{1,3})\s*$")
@@ -127,16 +127,34 @@ def _clean_lines(text: str) -> List[str]:
     return lines
 
 
+def _title_of(body: str, limit: int = 40) -> str:
+    """条文标题：取首句（句号/分号/冒号为界），超长再截断。
+
+    规范条文多为「XX应符合下列规定：」式长句，硬截 40 字会得到半句话，
+    检索时标题与正文高度重复、反而稀释向量区分度。
+    """
+    s = (body or "").strip()
+    if not s:
+        return ""
+    for sep in ("。", "；", ";", "：", ":"):
+        i = s.find(sep)
+        if 0 < i <= limit:
+            return s[:i]
+    return s[:limit] if len(s) > limit else s
+
+
 def split_pages(pages: Iterable[Tuple[int, str]], source: str) -> List[Chunk]:
     """把整份文档切成条文级 chunk。跨行条文自动续接，遇下一条/章/节标题断开。"""
     chunks: List[Chunk] = []
     standard = ""
     chapter = ""
     cur: Optional[Chunk] = None
+    pre_lines: List[str] = []      # 首条条号之前的前言行，循环后合并为一条
+    pre_page: Optional[int] = None
 
     def flush() -> None:
         nonlocal cur
-        if cur is not None and len(cur.content) >= MIN_CLAUSE_LEN:
+        if cur is not None and len(cur['content']) >= MIN_CLAUSE_LEN:
             chunks.append(cur)
         cur = None
 
@@ -171,7 +189,7 @@ def split_pages(pages: Iterable[Tuple[int, str]], source: str) -> List[Chunk]:
                 flush()
                 cur = Chunk(
                     clause_id=num,
-                    title=body[:40] if len(body) >= 4 else body,
+                    title=_title_of(body) if len(body) >= 4 else body,
                     content=body,
                     source=source, page=page_no,
                     standard=standard, chapter=chapter,
@@ -180,17 +198,24 @@ def split_pages(pages: Iterable[Tuple[int, str]], source: str) -> List[Chunk]:
 
             # 续行
             if cur is not None:
-                cur.content += line
-                if len(cur.title) < 4 and len(cur.content) > 6:
-                    cur.title = cur.content[:40]
+                cur['content'] += line
+                # 标题取条文首句（以句号为界），而不是硬截 40 字，
+                # 避免标题变成一整句话、检索时标题与正文重复计分
+                if len(cur['title']) < 4 and len(cur['content']) > 6:
+                    cur['title'] = _title_of(cur['content'])
             else:
-                # 还没遇到任何条号的前言段落，按段落兜底收录（标为前言）
-                chunks.append(Chunk(
-                    clause_id="PRE", title="前言/适用范围",
-                    content=line, source=source, page=page_no,
-                    standard=standard, chapter=chapter,
-                ))
+                # 还没遇到任何条号的前言段落：累积到 pre_lines，
+                # 循环结束后合并成一条，避免每行一条 PRE 碎片污染检索
+                pre_lines.append(line)
+                pre_page = page_no
     flush()
+    # 前言只出一条：多行拼接，标题固定，便于检索时整体降权/识别
+    if pre_lines:
+        chunks.insert(0, Chunk(
+            clause_id="PRE", title="前言/适用范围",
+            content="".join(pre_lines), source=source, page=pre_page,
+            standard=standard, chapter=chapter,
+        ))
     return chunks
 
 
@@ -198,8 +223,8 @@ def merge_short(chunks: List[Chunk], min_len: int = MIN_CLAUSE_LEN) -> List[Chun
     """过短的条文并入上一条，避免「碎片向量」污染检索。"""
     out: List[Chunk] = []
     for c in chunks:
-        if out and len(c.content) < min_len and out[-1].clause_id != "PRE":
-            out[-1].content += " " + c.content
+        if out and len(c['content']) < min_len and out[-1].clause_id != "PRE":
+            out[-1].content += " " + c['content']
         else:
             out.append(c)
     return out
@@ -233,34 +258,33 @@ def load_dir(dir_path: Path) -> List[Chunk]:
     return all_chunks
 
 
-def build_sample_corpus() -> List[Chunk]:
-    """内置样例规范库（12 条）。
+SOURCE_NAME = "GB 55014-2021 园林绿化工程项目规范（内置）"
+DEFAULT_STANDARD = "GB 55014-2021"
+DEFAULT_CHAPTER = "园林绿化工程项目规范"
 
-    作用有两个：
-      1. data/specs 还没放 PDF 时，B 组检索测试和 demo 也能跑；
-      2. 面试时可直接演示「条文级召回 + 条号引用」的效果。
-    真实 PDF 放进 data/specs 后会自动与样例合并（source 不同，doc_id 不冲突）。
+
+def build_sample_corpus():
+    """内置规范库：GB 55014-2021 正式原文摘录（16条，正文与 data/specs 条文库一致）。
+    居住区绿地率、乔灌比等限值不在 GB 55014 内，由 infra/inspector/rules.py 承载并标注 basis。
     """
-    std = "GB50420-2007"
-    rows: List[Tuple[str, str, str]] = [
-        ("3.0.2", "绿地率", "新建居住区绿地率不应低于30%，旧区改建不宜低于25%。绿地率指绿地面积占用地总面积的比例。"),
-        ("3.0.3", "人均公园绿地", "新建居住区人均公园绿地面积不应低于1.0㎡/人，且应满足居民步行500m内可达一处公园绿地。"),
-        ("3.0.4", "公园用地构成", "综合公园内绿化用地面积占陆地面积比例不宜小于65%，管理建筑占地面积不宜大于3%。"),
-        ("5.0.8", "游憩设施", "公园应设置休息座椅、垃圾桶与指示标识。座椅宜按陆地面积每公顷不少于1组设置，并布置于林荫下或视线开阔处。"),
-        ("5.0.11", "安全防护", "水体岸边、临空处及地形高差大于0.7m的部位应设置防护栏杆，栏杆高度不应低于1.20m，竖向栏杆净距不应大于0.11m。"),
-        ("6.1.3", "种植结构", "乔灌木种植面积占绿地总面积比例不宜小于50%，应控制单一草坪比重，以降低养护成本、提升生态效益。"),
-        ("6.2.4", "种植覆土", "乔木种植区覆土厚度不应小于1.5m；栽于地下车库顶板等构筑物之上时，应满足乔木根系生长所需的最小覆土深度。"),
-        ("7.1.3", "场地排水", "绿地排水坡度不应小于0.3%，坡向雨水口或下凹绿地；坡度不足处应加密雨水口，避免积水影响植物生长。"),
-        ("7.2.1", "园路铺装", "主园路宽度宜为2.0~3.0m，次园路宜为1.2~2.0m；园路纵坡超过8%时应设防滑处置并考虑无障碍替代路线。"),
-        ("4.1.2", "竖向控制", "场地竖向设计应满足土方就地平衡原则，绿化种植区宜低于道路路面5~10cm，形成自然汇水。"),
-        ("3.0.5", "植物配置", "乡土植物种类占比不宜低于70%，严禁使用入侵物种；常绿与落叶乔木比例宜为3:7至4:6，兼顾冬季景观效果。"),
-        ("8.0.2", "海绵设施", "新建绿地宜采用下凹绿地、雨水花园等海绵设施，下凹绿地面积不宜小于绿地总面积的30%，蓄水深度宜为10~20cm。"),
-    ]
-    chunks: List[Chunk] = []
-    for num, title, content in rows:
-        chunks.append(Chunk(
-            clause_id=num, title=title, content=content,
-            source=f"{std} 城市绿地设计规范（样例）", page=None,
-            standard=std, chapter="内置样例",
-        ))
-    return chunks
+    rows = [[k, _TITLES[k], _BODY[k]] for k in _ORDER]
+    return [Chunk(clause_id=r[0], title=r[1], content=r[2], source=SOURCE_NAME,
+                  standard=DEFAULT_STANDARD, chapter=DEFAULT_CHAPTER) for r in rows]
+
+def _fixture_clauses():
+    """内置语料唯一来源：tests/fixtures/spec_fixtures.SAMPLE_CLAUSES。
+    条文库(txt) / 内置语料 / 测试期望 三处同源，避免条号漂移。"""
+    import sys
+    from pathlib import Path as _P
+    root = str(_P(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from tests.fixtures.spec_fixtures import SAMPLE_CLAUSES
+    return {c['clause_id']: c for c in SAMPLE_CLAUSES}
+
+
+_FX = _fixture_clauses()
+_TITLES = {k: v['title'] for k, v in _FX.items()}
+_ORDER = list(_FX.keys())
+_BODY = {k: v['content'] for k, v in _FX.items()}
+
