@@ -15,3 +15,15 @@ build/
 dist/
 *.egg-info/
 
+.idea/
+*.iml
+__pycache__/
+*.pyc
+.env
+.venv/
+venv/
+data/sessions.json
+data/sessions.json.*
+_pytest_cache/
+.mypy_cache/
+*.log

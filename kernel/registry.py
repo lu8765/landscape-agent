@@ -52,9 +52,10 @@ def _resolve(name: str) -> Any:
         return None
     try:
         impl = fn()
-    except Exception as exc:
-        warning("mid_factory_failed", name=name, error=str(exc))
-        return None
+    except (ImportError, AttributeError, TypeError, ValueError) as exc:
+        warning("mid_factory_failed", name=name,
+              type=type(exc).__name__, error=str(exc))
+        raise
     with _lock:
         _IMPL[name] = impl
     info("mid_built", name=name, impl=type(impl).__name__)
