@@ -10,7 +10,6 @@ data/sessions/*.json
 data/pg/
 *.log
 .env
-docs/architecture.png
 build/
 dist/
 *.egg-info/
