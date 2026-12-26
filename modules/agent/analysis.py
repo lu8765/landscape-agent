@@ -20,22 +20,25 @@ common.types(纯数据) ← modules.agent.analysis(口径) ← service/graph/api
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence
+from typing import MutableMapping, Optional, Sequence, TypeVar
 
-from common.types import EMPTY_CLAUSE, SpecHit, Violation, norm_clause
+from common.types import (EMPTY_CLAUSE, RateLimit, RuleOutcomePort, SpecHit,
+                          ViolationPort, norm_clause)
+from kernel.registry import get_business
 
-__all__ = ["RateLimit", "LIMITS", "limit_for", "applies_to", "cite_of",
-           "Finding", "build_findings", "norm_clause", "EMPTY_CLAUSE",
+__all__ = ["RateLimit", "LIMITS", "limit_for", "limit_clause_for", "applies_to",
+           "cite_of", "Finding", "build_findings", "norm_clause", "EMPTY_CLAUSE",
            "PROJECT_TYPE_ALIAS", "clause_of"]
 
 
 # ---------------------------------------------------------------- 条号
 
 
-def clause_of(v: Any) -> str:
+def clause_of(v: object) -> str:
     """从 Violation / dict / str 里安全取条号（已归一化）。"""
-    if isinstance(v, Violation):
+    if hasattr(v, "clause_id"):
         raw = v.clause_id
     elif isinstance(v, dict):
         raw = str(v.get("clause_id") or "")
@@ -44,7 +47,7 @@ def clause_of(v: Any) -> str:
     return norm_clause(raw)
 
 
-def cite_of(h: Any) -> str:
+def cite_of(h: object) -> str:
     """引用格式：《来源》条号 标题。SpecHit / dict 都可传入。"""
     if isinstance(h, SpecHit):
         return h.cite()
@@ -56,77 +59,60 @@ def cite_of(h: Any) -> str:
     return str(getattr(h, "cite", lambda: str(h))())
 
 
-# ---------------------------------------------------------------- 限值表
+# ---------------------------------------------------------------- 限值表（数据来自业务库端口，运行期为 PostgreSQL）
 
 
-@dataclass(frozen=True)
-class RateLimit:
-    """一条可机器判定的限值。
-
-    clause_id  纯条号
-    threshold  数值下限
-    display    展示用限值文案
-    rule_id    违规时挂的规则号（合规时不用）
-    scope      适用项目类型；None 表示不限类型
-    op         比较算子：">=" 或 ">"
-    unit       量纲，当前只处理 "%"
-    """
-
-    clause_id: str
-    threshold: float
-    display: str
-    rule_id: str
-    scope: Optional[tuple] = None
-    op: str = ">="
-    unit: str = "%"
-
-    def passed(self, value: float) -> bool:
-        return value > self.threshold if self.op == ">" else value >= self.threshold
+def _business():
+    business = get_business()
+    if business is None:
+        raise RuntimeError("业务库未装配")
+    return business
 
 
-#: 可机器判定的限值条文（GB 55014-2021 现行强条）。
-#: 只登记「不应低于 / 应大于」类可数值比较的强条；「宜 / 不宜」类不进表，走 INFO。
-LIMITS: Dict[str, RateLimit] = {
-    "2.2.3": RateLimit("2.2.3", 30.0, "不应低于30%", "LR-001",
-                       scope=("居住区", "住宅", "小区", "商业办公", "商业")),
-    # 人均公园绿地（转引 GB 50180-2018，见条文库 6.0.3）
-    "6.0.3": RateLimit("6.0.3", 1.0, "不应小于1㎡/人", "LR-003",
-                       scope=("居住区", "住宅", "小区")),
-    # 公园绿化用地占比：与 2.2.3 绿率率同条不同指标，键加后缀避免覆盖
-    "2.2.3#park": RateLimit("2.2.3", 65.0, "应大于陆地面积65%", "LR-004",
-                            scope=("公园", "综合公园", "公园用地"), op=">"),
-    # 道路绿地率（转致条 7.0.2）
-    "7.0.2": RateLimit("7.0.2", 20.0, "不应低于20%", "RD-001",
-                       scope=("道路绿地", "道路")),
-}
-
-#: 项目类型别名：用户写法 → 归一口径
-PROJECT_TYPE_ALIAS = {
-    "住宅": "居住区", "小区": "居住区", "居住区": "居住区",
-    "商业": "商业办公", "商业办公": "商业办公",
-    "公园": "公园", "综合公园": "公园", "公园用地": "公园",
-    "道路": "道路绿地", "道路绿地": "道路绿地",
-    "广场": "广场",
-}
+T = TypeVar("T")
 
 
-def limit_for(clause_id: str) -> Optional[RateLimit]:
-    """按条号查限值。条号先归一化，兼容带规范号的写法。"""
-    return LIMITS.get(norm_clause(clause_id))
+class _LazyCatalog(Mapping[str, T]):
+    """业务库目录的只读懒加载视图：首次访问才读库，避免 import 期连接 PG。"""
+
+    def __init__(self, loader: Callable[[], Mapping[str, T]]) -> None:
+        self._loader = loader
+        self._data: Optional[Mapping[str, T]] = None
+
+    def _load(self) -> Mapping[str, T]:
+        if self._data is None:
+            self._data = self._loader()
+        return self._data
+
+    def __getitem__(self, key: str) -> T:
+        return self._load()[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._load())
+
+    def __len__(self) -> int:
+        return len(self._load())
+
+
+#: 兼容旧导入的只读视图；真正查询走业务库，不在代码里复制业务数据
+LIMITS: Mapping[str, RateLimit] = _LazyCatalog(lambda: _business().limits())
+PROJECT_TYPE_ALIAS: Mapping[str, str] = _LazyCatalog(lambda: _business().project_type_alias())
+
+
+def limit_for(clause_id: str, project_type: str = "",
+              metric: str = "") -> Optional[RateLimit]:
+    """按条号查限值；同条多指标时用 metric / 项目类型选中对应那一项。"""
+    return _business().limit_for(clause_id, project_type, metric)
+
+
+def limit_clause_for(metric: str) -> str:
+    """指标 → 可机器判定的限值条号；未登记返回空串。"""
+    return _business().limit_clause_for(metric)
 
 
 def applies_to(limit: RateLimit, project_type: str) -> Optional[bool]:
-    """该限值是否适用于此项目类型。
-
-    True  适用；False 明确不适用（跨类型，应提示而非判定）；
-    None  项目类型未知，无法判断（走 INFO）。
-    """
-    if not limit.scope:
-        return True
-    pt = PROJECT_TYPE_ALIAS.get(str(project_type or "").strip())
-    if not pt:
-        return None
-    return any(PROJECT_TYPE_ALIAS.get(s, s) == pt for s in limit.scope)
+    """该限值是否适用于此项目类型（口径来自业务库）。"""
+    return _business().applies_to(limit, project_type)
 
 
 # ---------------------------------------------------------------- Finding
@@ -147,11 +133,11 @@ class Finding:
     level: str = "INFO"                   # PASS / FAIL / WARN / INFO
     message: str = ""
     content: str = ""
-    computed: Optional[Dict[str, Any]] = None
+    computed: Optional[Mapping[str, object]] = None
     limit: Optional[str] = None
     rule_id: Optional[str] = None
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> Mapping[str, object]:
         return {
             "clause_id": self.clause_id, "title": self.title,
             "source": self.source, "level": self.level,
@@ -166,7 +152,7 @@ class Finding:
         return f"{head} {self.clause_id} {self.message}".strip()
 
 
-def _match_violation(viols: Sequence[Violation], cid: str) -> Optional[Violation]:
+def _match_violation(viols: Sequence[ViolationPort], cid: str) -> Optional[ViolationPort]:
     """找与条号关联的 violation。条号两侧都归一化，排除 "-" 空条号。"""
     if not cid:
         return None
@@ -177,31 +163,61 @@ def _match_violation(viols: Sequence[Violation], cid: str) -> Optional[Violation
     return None
 
 
-def build_findings(state: Any) -> List[Finding]:
-    """把 hits × computed × violations 归纳成结构化逐条依据。
+def _finding_level(outcome: RuleOutcomePort) -> str:
+    """把检测 outcome 转成面向用户的逐条依据等级。"""
+    if outcome.status == "hint":
+        return "INFO"
+    if outcome.status in ("violation", "error"):
+        return "FAIL" if outcome.level == "FATAL" else "WARN"
+    return "PASS"
 
-    合规场景也有 PASS/INFO 条目 —— 这是 findings 不再恒空的根本。
-    state 只需有 hits / computed / check 三个属性（AgentState 满足）。
+
+def _finding_from_outcome(outcome: RuleOutcomePort, *, computed: Mapping[str, object],
+                          source: str = "", content: str = "") -> Finding:
+    level = _finding_level(outcome)
+    return Finding(
+        clause_id=norm_clause(outcome.clause_id) or outcome.clause_id,
+        title=outcome.title,
+        source=source or outcome.basis,
+        level=level,
+        message=outcome.message,
+        content=content,
+        computed=dict(computed) if computed else None,
+        limit=outcome.display or None,
+        rule_id=outcome.rule_id if level in ("FAIL", "WARN") else None,
+    )
+
+
+def build_findings(state: object) -> list[Finding]:
+    """把检测 outcome × hits 归纳成结构化逐条依据（检测中台是唯一判定口径）。
+
+    - 规则 PASS/FAIL/WARN/INFO 全部来自检测中台 outcomes，不再用业务库旧限值二次判分；
+    - 输出体检 OUT-* 仍从 check.violations 关联；
+    - 未被任何规则覆盖的检索条文如实标 INFO「现有资料无法判断」。
     """
-    computed: Dict[str, Any] = dict(getattr(state, "computed", None) or {})
-    hits: Sequence[Any] = getattr(state, "hits", None) or []
+    computed: MutableMapping[str, object] = dict(getattr(state, "computed", None) or {})
+    hits: Sequence[object] = getattr(state, "hits", None) or []
     check = getattr(state, "check", None)
-    viols: List[Violation] = list(check.violations) if check else []
-    ptype = str((getattr(state, "slots", None) or {}).get("project_type") or "")
+    viols: list[ViolationPort] = list(check.violations) if check else []
+    outcomes: list[RuleOutcome] = list(getattr(check, "outcomes", ()) or ())
+    judged = [o for o in outcomes if o.status in ("pass", "violation", "hint", "error")]
+    used: set[int] = set()
+    out: list[Finding] = []
 
-    is_rate = computed.get("unit") == "%"
-    try:
-        val = float(computed.get("value")) if is_rate and computed.get("value") is not None else None
-    except (TypeError, ValueError):
-        val = None
-
-    out: List[Finding] = []
     for h in hits:
-        cid = clause_of(getattr(h, "clause_id", ""))
+        cid = norm_clause(getattr(h, "clause_id", ""))
         src = str(getattr(h, "source", "") or "")
         title = str(getattr(h, "title", "") or "")
         content = str(getattr(h, "content", "") or "")
-        limit = limit_for(cid)
+        matched = [o for o in judged if norm_clause(o.clause_id) == cid]
+        if matched:
+            # 同条号多条规则：优先展示不合规，再展示通过/提示
+            matched.sort(key=lambda o: 0 if o.status in ("violation", "error") else 1)
+            for outcome in matched:
+                used.add(id(outcome))
+                out.append(_finding_from_outcome(outcome, computed=computed,
+                                                 source=src, content=content))
+            continue
 
         rel = _match_violation(viols, cid)
         if rel is not None:
@@ -210,35 +226,19 @@ def build_findings(state: Any) -> List[Finding]:
                 level="FAIL" if rel.level == "FATAL" else "WARN",
                 message=rel.message, content=content,
                 computed=dict(computed) if computed else None,
-                limit=limit.display if limit else None, rule_id=rel.rule_id,
+                limit=rel.expected, rule_id=rel.rule_id,
             ))
             continue
-
-        if limit and val is not None:
-            scope = applies_to(limit, ptype)
-            if scope is True:
-                ok = limit.passed(val)
-                out.append(Finding(
-                    clause_id=cid, title=title, source=src,
-                    level="PASS" if ok else "FAIL",
-                    message=(f"本项目{val}%，达到「{limit.display}」要求" if ok
-                             else f"本项目{val}%，未达「{limit.display}」要求"),
-                    content=content, computed=dict(computed),
-                    limit=limit.display, rule_id=None if ok else limit.rule_id,
-                ))
-                continue
-            if scope is False:
-                out.append(Finding(
-                    clause_id=cid, title=title, source=src, level="INFO",
-                    message=f"该条适用于其他项目类型（{limit.display}），本项目不据此判定",
-                    content=content, computed=dict(computed), limit=limit.display,
-                ))
-                continue
 
         out.append(Finding(
             clause_id=cid, title=title, source=src, level="INFO",
             message="现有资料无法判断，需补充相关资料",
             content=content, computed=dict(computed) if computed else None,
-            limit=limit.display if limit else None,
         ))
+
+    # 有判定但检索未召回的规则（例如未提供条文）也保留在逐条依据里，避免结论丢失
+    for outcome in judged:
+        if id(outcome) in used:
+            continue
+        out.append(_finding_from_outcome(outcome, computed=computed))
     return out

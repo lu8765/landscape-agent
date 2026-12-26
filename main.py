@@ -9,23 +9,19 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Dict, Optional
+from typing import Mapping, Optional
 
-from common.logger import info
-from infra.llm.client import build_llm
-from modules.agent.tools import ToolRegistry
-from modules.chat.main import build_context, handle          # noqa: F401  (re-export)
-from modules.conversation import service as conv
-
-_REGISTRY = ToolRegistry()
+from kernel.bootstrap import setup
+from modules.chat.main import build_app_context, build_context, handle   # noqa: F401  (re-export)
 
 
 def _ctx():
-    return build_context(llm_client=build_llm())
+    setup()                                   # 装钩子与中台绑定（幂等）
+    return build_app_context()
 
 
 async def ask(session_id: str, text: str,
-              industry: str = "landscape") -> Dict[str, Any]:
+              industry: str = "landscape") -> Mapping[str, object]:
     """单次问答（供脚本/评测调用）。"""
     return await handle(session_id, text, industry, _ctx())
 

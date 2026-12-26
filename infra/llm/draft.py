@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from typing import Any, Dict, List, Optional, Set
+from typing import Optional
 
 from common.logger import info, warning
 from infra.llm.client import LLMClient, NullLLM
@@ -60,7 +60,7 @@ def _fmt_src(src: str) -> str:
 # ---------------------------------------------------------------- 事实注入
 
 
-def _hit_text(hit: Any) -> str:
+def _hit_text(hit: object) -> str:
     """按真实字段拼装注入文本：必须带原文与限值，否则模型只能瞎猜。"""
     if not isinstance(hit, Mapping):
         return "- " + str(hit)
@@ -72,8 +72,11 @@ def _hit_text(hit: Any) -> str:
     return f"- {head}：{body}".strip()
 
 
-def build_facts_block(hits, computed, violations, inspector_draft: str = "") -> str:
-    parts: List[str] = []
+def build_facts_block(hits, computed, violations, inspector_draft: str = "",
+                      assumptions=None, metric_label: str = "") -> str:
+    parts: list[str] = []
+    if assumptions:
+        parts.append("【口径说明】\n" + "\n".join(f"- {a}" for a in assumptions))
     lines = [_hit_text(h) for h in (hits or [])]
     parts.append(_H_title + "\n"
                  + ("\n".join(lines) if lines else "（无检索结果）"))
@@ -82,7 +85,7 @@ def build_facts_block(hits, computed, violations, inspector_draft: str = "") -> 
         val = computed.get("value")
         unit = computed.get("unit") or ""
         extra = computed.get("formula") or ""
-        label = str(computed.get("metric") or "绿地率")
+        label = metric_label or str(computed.get("metric") or "计算结果")
         body = f"- {label} = {val}{unit}" if val is not None else "- " + str(computed)
         if extra:
             body += f"\n- 计算式：{extra}"
@@ -112,9 +115,9 @@ def build_evidence_prompt(question: str, facts: str) -> str:
 # ---------------------------------------------------------------- 幻觉拦截
 
 
-def _limit_tokens(hits: Iterable[Any]) -> Set[str]:
+def _limit_tokens(hits: Iterable[object]) -> set[str]:
     """从 hits 抽允许的「规范限值」集合（归一化后）。"""
-    allow: Set[str] = set()
+    allow: set[str] = set()
     for h in (hits or []):
         body = _hit_text(h)
         for m in re.finditer(
@@ -126,7 +129,7 @@ def _limit_tokens(hits: Iterable[Any]) -> Set[str]:
     return allow
 
 
-def validate_output(draft: str, hits) -> List[str]:
+def validate_output(draft: str, hits) -> list[str]:
     """幻觉拦截：条号 / 标准号 / 规范限值 + 事实否认自检。
 
     计算值（如 36.67%）与用户输入值本就不在条文里，不当幻觉拦；
@@ -136,14 +139,14 @@ def validate_output(draft: str, hits) -> List[str]:
     if not text.strip():
         return ["empty_output"]
 
-    allow_clause: Set[str] = set()
-    allow_std: Set[str] = set()
+    allow_clause: set[str] = set()
+    allow_std: set[str] = set()
     for h in (hits or []):
         blob = _hit_text(h)
         allow_clause.update(_CLAUSE_RE.findall(blob))
         allow_std.update(x.replace(" ", "") for x in _STD_RE.findall(blob))
 
-    problems: List[str] = []
+    problems: list[str] = []
     cited = {m.group(1) for m in re.finditer(
         r"第?\s*([1-9]\d{0,2}(?:\.[1-9]\d{0,2}){1,2})\s*条", text)}
     bad = sorted(c for c in cited if c not in allow_clause)
@@ -170,11 +173,11 @@ def validate_output(draft: str, hits) -> List[str]:
     return problems
 
 
-def allowed_tokens(hits: Iterable[Any]) -> Dict[str, set]:
+def allowed_tokens(hits: Iterable[object]) -> Mapping[str, set[str]]:
     """从 hits 抽出模型允许引用的条号 / 标准号 / 数字。"""
-    clause: Set[str] = set()
-    std: Set[str] = set()
-    nums: Set[str] = set()
+    clause: set[str] = set()
+    std: set[str] = set()
+    nums: set[str] = set()
     for h in (hits or []):
         blob = _hit_text(h)
         clause.update(_CLAUSE_RE.findall(blob))
@@ -183,10 +186,10 @@ def allowed_tokens(hits: Iterable[Any]) -> Dict[str, set]:
     return {"clause": clause, "std": std, "num": nums}
 
 
-def check_limits(text: str, hits: Iterable[Any]) -> List[str]:
+def check_limits(text: str, hits: Iterable[object]) -> list[str]:
     """只校验『规范限值』类数值，放行计算值与用户输入值。"""
     allow = _limit_tokens(hits)
-    problems: List[str] = []
+    problems: list[str] = []
     for m in re.finditer(
         r"(?:不应低于|不应大于|不宜小于|不宜低于|不应超过|不宜超过|规定|要求|标准)"
         r"\s*([0-9.]+)\s*[%％]", text or ""):
@@ -198,20 +201,23 @@ def check_limits(text: str, hits: Iterable[Any]) -> List[str]:
 # ---------------------------------------------------------------- 对外入口
 
 
-def build_clarify_prompt(missing: List[str], question: str) -> str:
+def build_clarify_prompt(missing: list[str], question: str) -> str:
     return (f"【用户问题】\n{question or '（未指明）'}\n\n"
-            f"【缺失信息】\n" + "\n".join(f"- {m}" for m in missing) + "\n\n"
-            f"【任务】\n用一句话向用户追问上述缺失信息，"
-            f"说明需要什么、用途是什么，语气礼貌专业，不超过 60 字。")
+            "【缺失信息】\n" + "\n".join(f"- {m}" for m in missing) + "\n\n"
+            "【任务】\n用一句话向用户追问上述缺失信息，"
+            "说明需要什么、用途是什么，语气礼貌专业，不超过 60 字。")
 
 
-async def llm_opinion(question: str, hits: Iterable[Any],
-                      computed: Optional[Dict[str, Any]],
+async def llm_opinion(question: str, hits: Iterable[object],
+                      computed: Optional[Mapping[str, object]],
                       violations: Iterable[str],
-                      llm: Optional[LLMClient] = None) -> Optional[str]:
+                      llm: Optional[LLMClient] = None,
+                      assumptions: Optional[Iterable[str]] = None,
+                      metric_label: str = "") -> Optional[str]:
     """生成审查意见；LLM 未配置/失败/幻觉 → 返回 None（调用方回退模板）。"""
     client = llm or NullLLM()
-    facts = build_facts_block(hits, computed, violations)
+    facts = build_facts_block(hits, computed, violations,
+                              assumptions=assumptions, metric_label=metric_label)
     text = await client.complete(SYSTEM_PROMPT,
                                 build_evidence_prompt(question, facts))
     if not text:
@@ -224,7 +230,7 @@ async def llm_opinion(question: str, hits: Iterable[Any],
     return text
 
 
-async def llm_clarify(missing: List[str], question: str,
+async def llm_clarify(missing: list[str], question: str,
                       llm: Optional[LLMClient] = None) -> Optional[str]:
     """LLM 改写反问话术；失败返回 None。反问不涉及条号，不做条号校验。"""
     if not missing:

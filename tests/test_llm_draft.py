@@ -3,7 +3,6 @@ import os
 import sys
 
 import pytest
-from pydantic import Field
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -145,6 +144,7 @@ def test_build_llm_without_key(monkeypatch):
         api_key = ""          # ← 改成实例值，别用 Field（避免 FieldInfo）
         base_url = ""
         model = "deepseek-flash"
+        timeout = 30.0
 
     class S:
         llm = Cfg()
@@ -161,12 +161,27 @@ def test_build_llm_with_key(monkeypatch):
         api_key = "sk-test"
         base_url = "https://api.deepseek.com"
         model = "deepseek-flash"
+        timeout = 30.0
 
     class S:
         llm = Cfg()
 
     monkeypatch.setattr("infra.llm.client.get_settings", lambda: S())
     assert isinstance(build_llm(), OpenAICompatLLM)
+
+def test_llm_settings_reads_env(monkeypatch):
+    from common.config import LLMSettings
+
+    monkeypatch.setenv("LLM_API_KEY", "sk-env-test")
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.deepseek.com")
+    monkeypatch.setenv("LLM_MODEL", "deepseek-env")
+    monkeypatch.setenv("LLM_TIMEOUT", "12.5")
+    cfg = LLMSettings()
+    assert cfg.api_key == "sk-env-test"
+    assert cfg.base_url == "https://api.deepseek.com"
+    assert cfg.model == "deepseek-env"
+    assert cfg.timeout == 12.5
+
 
 def test_client_defaults():
     c = OpenAICompatLLM(api_key="k", base_url="https://api.deepseek.com/",

@@ -16,13 +16,12 @@ ng(){ echo "  ❌ $1"; FAIL=1; }
 echo "== 0) 预检 =="
 command -v docker >/dev/null && ok "docker 存在: $(docker --version|head -1)" || ng "docker 不存在，先装 Docker Desktop"
 docker compose version >/dev/null 2>&1 && ok "compose 可用" || ng "docker compose 不可用"
-python -c "import asyncpg" 2>/dev/null && ok "asyncpg 已装" || echo "  ⚠️  asyncpg 未装（PG checkpointer 会降级内存；pip install asyncpg）"
-python -c "import psycopg" 2>/dev/null && echo "  ⚠️  psycopg 未装（pgvector 向量后端不可用，local 不受影响）" || echo "  ⚠️  psycopg 未装（pgvector 向量后端不可用，local 不受影响）"
-[ -f data/specs/GB_55014-2021_园林绿化工程项目规范.txt ] && ok "条文库 GB 55014-2021 存在" || ng "条文库缺失"
+python -c "import psycopg" 2>/dev/null && ok "psycopg 已装（数据中台 PG 路径可用）" || ng "psycopg 未装（数据中台 PG 路径不可用）"
+[ -f data/policies/landscape.json ] && ok "检测策略数据存在" || ng "检测策略数据缺失"
 grep -rq "50420" --include=*.py infra modules core common api && ng "仍有 py 引用旧标准号（DEPRECATED/注释除外需人工确认）" || ok "代码无旧标准号残留"
 
-echo "== 1) 配置语法 =="
-python -c "import yaml,io;list(yaml.safe_load_all(io.open('docker-compose.yml')));yaml.safe_load(io.open('docker-compose.override.yml'));print('  ✅ compose YAML 可解析')" || ng "compose YAML 解析失败"
+echo "== 1) 配置与离线自检 =="
+python tools/verify_pg_path.py || ng "离线 PG 路径自检失败"
 docker build --check . 2>&1 | tail -3 || true
 
 if [ "$MODE" = "build" ] || [ "$MODE" = "all" ]; then
@@ -32,7 +31,7 @@ fi
 
 if [ "$MODE" = "all" ]; then
   echo "== 3) 起 compose =="
-  SESSION_BACKEND=postgres docker compose up -d
+  POSTGRES_SESSION_BACKEND=postgres docker compose up -d
   sleep 10; docker compose ps
   echo "== 4) 容器内健康 =="
   for i in 1 2 3 4 5; do curl -sf localhost:${APP_PORT:-8000}/readyz && break; sleep 3; done; echo

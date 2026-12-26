@@ -1,119 +1,190 @@
-"""会话态读写：路由层与业务层共享的唯一状态入口。
+"""会话库读写门面：路由层与业务层共享的唯一状态入口。
 
-步骤 1-4 用进程内 dict + JSON 落盘（infra.data_base.session_store）；
-步骤 6 换成同一套 PostgreSQL 上的 LangGraph checkpointer，
-本模块的四个函数签名保持不变 —— 上层无感。
+只通过 kernel.registry 的 SessionPort 读写会话库，不直接 import 具体存储实现：
+    merge_slots / accumulate_slots   合并写，适合「用户又补了一条信息」
+    save_turn                        整轮快照，话题切换时丢弃旧话题槽位
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Mapping, MutableMapping, Optional
 
-from common.config import SLOT_QUESTIONS
-from infra.data_base import session_store as store
+from common.types import SlotState
+from core.router import TurnState, WorkingMemory
+from kernel.registry import get_business, get_session
 
-_DEFAULT: Dict[str, Any] = {"history_summary": "", "kept_slots": {}, "clarify_round": 0}
+#: 工作记忆只存这三个字段，多出来的键不落盘
+_MEMORY_KEYS = ("last_text", "topic", "history_summary")
 
 
-def get_state(session_id: str) -> dict:
-    st = store.get_state(session_id)
-    for k, v in _DEFAULT.items():
-        st.setdefault(k, v if not isinstance(v, dict) else {})
+def _blank() -> MutableMapping[str, object]:
+    return {"history_summary": "", "kept_slots": {}, "clarify_round": 0,
+            "working_memory": {}}
+
+
+def _sessions():
+    sessions = get_session()
+    if sessions is None:
+        raise RuntimeError("会话库未装配")
+    return sessions
+
+
+def get_state(session_id: str) -> MutableMapping[str, object]:
+    st = dict(_sessions().get(session_id) or {})
+    for key, value in _blank().items():
+        st.setdefault(key, {} if isinstance(value, dict) else value)
+    if not isinstance(st.get("working_memory"), dict):
+        st["working_memory"] = {}
+    if not isinstance(st.get("kept_slots"), dict):
+        st["kept_slots"] = {}
     return st
 
 
-def save_state(session_id: str, state: dict) -> None:
-    store.save_state(session_id, state)
+def save_state(session_id: str, state: Mapping[str, object]) -> None:
+    _sessions().save(session_id, dict(state))
 
 
-def merge_slots(session_id: str, new_slots: Optional[Dict[str, str]]) -> dict:
+# ---------------------------------------------------------------- 整轮读写（新口径）
+
+
+def load_turn(session_id: str, industry: str = "landscape") -> TurnState:
+    """把会话库里的快照装成路由层用的只读 TurnState。"""
+    st = get_state(session_id)
+    memory = st.get("working_memory") or {}
+    kept = st.get("kept_slots") or {}
+    return TurnState(
+        session_id=session_id,
+        industry=industry,
+        kept_slots=SlotState.from_mapping(kept),
+        working_memory=WorkingMemory(
+            last_text=str(memory.get("last_text") or ""),
+            topic=str(memory.get("topic") or ""),
+            history_summary=str(memory.get("history_summary") or ""),
+        ),
+        clarify_round=int(st.get("clarify_round") or 0),
+    )
+
+
+def save_turn(session_id: str, kept_slots: SlotState,
+              working_memory: WorkingMemory, clarify_round: int,
+              turn: Optional[Mapping[str, object]] = None) -> None:
+    """整轮快照写回：槽位、工作记忆、追问轮数一次落齐。
+
+    turn 非空时交给会话库追加到热缓存：PG 实现会按阈值归档原话与摘要，
+    本地实现仅用于离线测试，会忽略该字段。
+    """
+    _sessions().save_turn(session_id, kept_slots.as_mapping(), {
+        "last_text": working_memory.last_text,
+        "topic": working_memory.topic,
+        "history_summary": working_memory.history_summary,
+    }, clarify_round, turn=turn)
+
+
+# ---------------------------------------------------------------- 槽位合并（旧口径，API 显式 facts 仍用）
+
+
+def merge_slots(session_id: str, new_slots: Optional[Mapping[str, str]]) -> MutableMapping[str, str]:
     """业务执行后回写新确认的槽位，供下一轮复用。"""
     st = get_state(session_id)
-    st.setdefault("kept_slots", {}).update({k: str(v) for k, v in (new_slots or {}).items()})
+    kept = st.setdefault("kept_slots", {})
+    kept.update({k: str(v) for k, v in (new_slots or {}).items()})
     save_state(session_id, st)
-    return st
+    return kept
 
 
-def merge_facts(session_id: str, facts: Optional[Dict[str, Any]]) -> dict:
-    """合并调用方显式给定的结构化事实（API req.facts）。
-
-    与 merge_slots 的区别，别混用：
-        merge_slots —— 业务执行后回写「新确认」的槽位（执行核/模型产出）
-        merge_facts —— 调用方「显式给定」的事实（强类型来源，优先于文本猜测）
-
-    两者都落 kept_slots；router 只读 kept_slots，不感知 facts 形参。
-    值统一 str() 归一化，与 kept_slots 全 string 的口径一致。
-    """
-    if not facts:
-        return get_state(session_id)
-    clean = {k: str(v).strip() for k, v in dict(facts).items()
-             if v not in (None, "") and str(v).strip()}
-    if not clean:
-        return get_state(session_id)
-    return merge_slots(session_id, clean)
+# ---------------------------------------------------------------- 追问轮数
 
 
 def bump_clarify(session_id: str) -> int:
     from common.config import get_settings
     st = get_state(session_id)
-    st["clarify_round"] = st.get("clarify_round", 0) + 1
+    st["clarify_round"] = int(st.get("clarify_round") or 0) + 1
     if st["clarify_round"] > get_settings().app.clarify_max_round:
         st["clarify_round"] = get_settings().app.clarify_max_round
     save_state(session_id, st)
-    return st["clarify_round"]
-
-def accumulate_slots(session_id: str, slots: Optional[Dict[str, Any]]) -> dict:
-    """把本轮确认的槽位累积进会话态（只增不删），返回最新 kept_slots。
-
-    CLARIFY 轮也要落：用户分轮给出的信息（先绿地面积、后用地面积）
-    必须在后续轮次可见，否则会重复反问已给出的内容。
-    """
-    st = get_state(session_id)
-    kept = st.setdefault("kept_slots", {})
-    q = (slots or {}).get("query")
-    if q:
-        # 话题切换判断依赖 query 历史，query 一并保留（覆盖式更新）
-        kept["query"] = str(q)
-    for k, v in (slots or {}).items():
-        if v not in (None, ""):
-            kept[k] = str(v)
-    save_state(session_id, st)
-    return dict(kept)
+    return int(st["clarify_round"])
 
 
 def reset_clarify(session_id: str) -> None:
     st = get_state(session_id)
-    st["clarify_round"] = 0
+    working = st.get("working_memory") or {}
+    save_turn(session_id, SlotState.from_mapping(st.get("kept_slots") or {}),
+              WorkingMemory(
+                  last_text=str(working.get("last_text") or ""),
+                  topic=str(working.get("topic") or ""),
+                  history_summary=str(working.get("history_summary") or ""),
+              ), 0)
+
+
+def accumulate_slots(session_id: str, slots: Optional[Mapping[str, object]]) -> MutableMapping[str, str]:
+    """把本轮确认的槽位累积进会话态（只增不删），返回最新 kept_slots。"""
+    st = get_state(session_id)
+    kept = st.setdefault("kept_slots", {})
+    for key, value in (slots or {}).items():
+        if value not in (None, ""):
+            kept[key] = str(value)
     save_state(session_id, st)
+    return dict(kept)
 
 
-def missing_slots(state: dict, required: Optional[List[str]] = None) -> List[str]:
-    """按会话态判断还缺哪些槽位（路由 CLARIFY 的依据）。"""
-    from common.config import LANDSCAPE_SLOTS
-    kept = state.get("kept_slots", {})
-    # 只有「项目类型」是必填；面积类按需触发（有绿地率诉求时才问），否则会过度反问
-    want = list(required or ["project_type"])
-    if kept.get("green_area") or kept.get("total_area") or kept.get("green_rate"):
-        want = ["project_type", "total_area"]
-    missing = [s for s in want if not str(kept.get(s) or '').strip()]
-    if "green_rate" in missing and kept.get("green_area") and kept.get("total_area"):
-        missing = [s for s in missing if s != "green_rate"]
-    return missing
+# ---------------------------------------------------------------- 反问话术
 
 
-def ask_for(missing: List[str]) -> str:
+def ask_for(missing: list[str]) -> str:
+    """与检测中台 Inspector.ask_for 同口径：一次只问一项，话术来自业务库。"""
     if not missing:
         return ""
-    return " ".join(SLOT_QUESTIONS.get(s, f"请补充「{s}」。") for s in missing[:1])
+    business = get_business()
+    questions = business.slot_questions() if business is not None else {}
+    return questions.get(missing[0], f"请补充「{missing[0]}」。")
 
 
-def summarize(session_id: str, llm_client: Any = None) -> str:
-    """历史摘要：MVP 直接拼已确认槽位；步骤 5 用轻量模型滚动压缩。"""
+def summarize(session_id: str, llm_client: object = None) -> str:
+    """历史摘要：优先取长期库滚动摘要；没有时退回已确认槽位的确定性拼接。"""
+    _ = llm_client
+    sessions = _sessions()
+    getter = getattr(sessions, "latest_summary", None)
+    if callable(getter):
+        try:
+            latest = str(getter(session_id) or "")
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
+            latest = ""
+        if latest:
+            return latest
     st = get_state(session_id)
-    slots = st.get("kept_slots", {})
+    memory = st.get("working_memory") or {}
+    if isinstance(memory, Mapping):
+        stored = str(memory.get("history_summary") or "")
+        if stored:
+            return stored
+    slots = st.get("kept_slots") or {}
     if not slots:
-        return st.get("history_summary", "")
+        return str(st.get("history_summary") or "")
     return "已确认：" + "；".join(f"{k}={v}" for k, v in slots.items())
 
 
+def flush_session(session_id: str, summary: str | None = None) -> Mapping[str, object]:
+    """把热缓存归档到长期库；本地测试后端为无操作。"""
+    sessions = _sessions()
+    flusher = getattr(sessions, "flush", None)
+    if not callable(flusher):
+        return {"archived_turns": 0, "summary_updated": False}
+    return flusher(session_id, summary=summary)
+
+
+def history(session_id: str, limit: int = 100) -> list[dict[str, object]]:
+    """读长期原话（若当前后端支持）；用于查看会话事实源。"""
+    sessions = _sessions()
+    reader = getattr(sessions, "list_turns", None)
+    if not callable(reader):
+        return []
+    return list(reader(session_id, limit=limit))
+
+
 def reset(session_id: str) -> None:
-    store.reset(session_id)
+    _sessions().reset(session_id)
+
+
+__all__ = ["get_state", "save_state", "load_turn", "save_turn",
+           "merge_slots", "bump_clarify", "reset_clarify",
+           "accumulate_slots", "ask_for", "summarize", "flush_session",
+           "history", "reset"]

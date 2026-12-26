@@ -26,3 +26,8 @@ data/sessions.json.*
 _pytest_cache/
 .mypy_cache/
 *.log
+
+# 本地验收与运行产物
+chat-acceptance-*.json
+logs/
+*.zip

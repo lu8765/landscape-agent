@@ -79,7 +79,7 @@ def t_checkpointer() -> None:
     ok("lg 非 None", c.lg is not None)
     try:
         c.put("k", "v"); c.get("k"); c.clear(); r = True
-    except Exception:
+    except (AttributeError, TypeError, ValueError, RuntimeError, OSError):
         r = False
     ok("put/get/clear 不抛异常", r)
 
@@ -118,12 +118,19 @@ def t_dockerfile() -> None:
     ok("CMD 存在", any(l.startswith("CMD") for l in lines))
     cmd = " ".join(l for l in lines if l.startswith("CMD"))
     ok("CMD 为单进程非 reload", "uvicorn" in cmd and "serve:app" in cmd and "--reload" not in cmd, cmd[:70])
-    ok("compose 未开 reload", "reload" not in (ROOT / "docker-compose.yml").read_text(encoding="utf-8").lower())
+    compose_text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    ok("compose 未开 --reload", "--reload" not in compose_text.lower())
     ok("无明文密钥", not any(k in df for k in ("SECRET_KEY=", "PASSWORD=")))
-    import yaml
+    # 只用标准库做存在性与服务段检查；不引入 PyYAML 新依赖
     for f in ("docker-compose.yml", "docker-compose.override.yml"):
         p = ROOT / f
-        ok(f"{f} YAML 可解析", p.exists() and bool(yaml.safe_load(p.read_text(encoding="utf-8"))))
+        text = ""
+        if p.exists():
+            try:
+                text = p.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                text = ""
+        ok(f"{f} 存在且含 services 段", "services:" in text)
 
 
 if __name__ == "__main__":

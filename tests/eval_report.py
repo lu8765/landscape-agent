@@ -9,8 +9,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import statistics
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -18,19 +18,33 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from infra.data_base.session_store import SessionLibrary          # noqa: E402
+from infra.data_center.business_store import BusinessLibrary      # noqa: E402
+from infra.data_center.center import DataCenter, KnowledgeLibrary # noqa: E402
+from infra.data_center.skill_store import SkillLibrary            # noqa: E402
 from infra.data_center.spec_loader import build_sample_corpus      # noqa: E402
 from infra.data_center.vector_store import VectorStore            # noqa: E402
 from infra.inspector.validator import Inspector                   # noqa: E402
+from kernel.registry import set_center, set_inspector             # noqa: E402
 from modules.agent.service import run_check                       # noqa: E402
-from modules.agent.tools.spec_search import set_store             # noqa: E402
 from tests.fixtures.spec_fixtures import A_CASES, B_CASES        # noqa: E402
 
 
 async def main() -> dict:
+    tmp = Path(tempfile.mkdtemp(prefix="landscape-eval-"))
     store = VectorStore(backend="local")
+    store._local.path = tmp / "vector_store.json"
+    store._legacy_path = None
     store.ingest(build_sample_corpus())
-    set_store(store)
-    inspector = Inspector()
+    business = BusinessLibrary()
+    inspector = Inspector(slot_questions=business.slot_questions())
+    center = DataCenter(
+        KnowledgeLibrary(store, specs_dir=tmp / "specs",
+                         manifest_path=tmp / "knowledge_manifest.json"),
+        business, SkillLibrary(), SessionLibrary(),
+    )
+    set_center(center)
+    set_inspector(inspector)
 
     # A 组：拦截率
     a_ok, a_lat = 0, []

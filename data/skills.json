@@ -1,0 +1,114 @@
+{
+  "schema": 1,
+  "skills": [
+    {
+      "name": "spec_search",
+      "description": "检索景观/园林行业规范条文。输入自然语言问题或条号，返回带条号、来源、相关度的条文原文。凡引用规范必须先调本工具。",
+      "risk": "read",
+      "required": [
+        "query"
+      ],
+      "parameters": {
+        "query": {
+          "type": "string",
+          "description": "检索问题或条号，如『居住区绿地率』『2.2.3』"
+        },
+        "top_k": {
+          "type": "integer",
+          "description": "返回条数，默认取配置值",
+          "default": 5
+        },
+        "source": {
+          "type": "string",
+          "description": "限定规范来源（文件名/标准号），可选"
+        },
+        "strict": {
+          "type": "boolean",
+          "description": "true=低于阈值时返回空（拒答）",
+          "default": false
+        }
+      },
+      "calculations": []
+    },
+    {
+      "name": "calculator",
+      "description": "确定性数值计算：支持 green_rate（绿地率）、ratio（占比）、mul、div、sub。",
+      "risk": "read",
+      "required": [
+        "op"
+      ],
+      "parameters": {
+        "op": {
+          "type": "string",
+          "enum": [
+            "green_rate",
+            "ratio",
+            "mul",
+            "div",
+            "sub"
+          ]
+        },
+        "metric": {
+          "type": "string",
+          "description": "本次计算对应的指标名"
+        },
+        "green_area": {
+          "type": "number",
+          "description": "绿地面积（㎡）"
+        },
+        "total_area": {
+          "type": "number",
+          "description": "用地总面积（㎡）"
+        },
+        "a": {
+          "type": "number"
+        },
+        "b": {
+          "type": "number"
+        },
+        "unit": {
+          "type": "string",
+          "default": "%"
+        }
+      },
+      "calculations": [
+        {
+          "metric": "green_rate",
+          "op": "green_rate",
+          "inputs": [
+            "green_area",
+            "total_area"
+          ],
+          "arg_names": [
+            "green_area",
+            "total_area"
+          ]
+        },
+        {
+          "metric": "planting_ratio",
+          "op": "ratio",
+          "inputs": [
+            "planting_area",
+            "park_area"
+          ],
+          "arg_names": [
+            "a",
+            "b"
+          ]
+        },
+        {
+          "metric": "building_ratio",
+          "op": "ratio",
+          "inputs": [
+            "building_area",
+            "park_area"
+          ],
+          "arg_names": [
+            "a",
+            "b"
+          ]
+        }
+      ]
+    }
+  ]
+}

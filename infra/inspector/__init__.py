@@ -1,14 +1,25 @@
-"""检测中台（监理方）：规则表 + 校验器，纯函数、零 LLM 依赖。
+"""检测中台：独立、可插拔、高内聚的检测模块。
 
-    rules.RULES        20+ 条景观硬性规范规则（每条挂条号）
-    validator.Inspector 提取数值 → 比对 → 打回 / 反问
+    contracts  Violation / CheckResult / RuleOutcome / PolicyPack（纯 dataclass）
+    hooks      HookBus（实例级挂点，独立于项目其它层）
+    audit      AuditPlane（metrics + JSONL / PostgreSQL / LangSmith sink）
+    rules      策略包加载、规则自检与单条规则判定
+    validator  Inspector：输入侧校验、缺料反问、输出侧溯源
 
-它同时管两件事：
-    1. 输入侧：facts 不合规 → 打回，附条号
-    2. 输出侧：LLM 初稿引用无法溯源 → 拒绝输出
+本包只依赖 Python 标准库与已列依赖（psycopg / requests），不 import common / kernel / modules。
 """
-from .rules import RULES, Rule, get_rules, validate_rule_table
+from .audit import AuditPlane, JsonlAuditSink, LangSmithSink, PgAuditSink
+from .contracts import CheckResult, PolicyPack, RuleOutcome, Violation
+from .hooks import HookBus, HookCtx, HookRejected, Stage
+from .rules import (DEFAULT_PACK, DEFAULT_POLICY_PATH, RULES, Rule,
+                    get_rules, load_policy, validate_rule_table)
 from .validator import Inspector, get_inspector, inspect
 
-__all__ = ["RULES", "Rule", "get_rules", "validate_rule_table",
-           "Inspector", "get_inspector", "inspect"]
+__all__ = [
+    "Violation", "RuleOutcome", "CheckResult", "PolicyPack",
+    "HookBus", "HookCtx", "HookRejected", "Stage",
+    "AuditPlane", "JsonlAuditSink", "PgAuditSink", "LangSmithSink",
+    "Rule", "RULES", "DEFAULT_PACK", "DEFAULT_POLICY_PATH",
+    "get_rules", "load_policy", "validate_rule_table",
+    "Inspector", "get_inspector", "inspect",
+]

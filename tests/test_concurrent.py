@@ -31,3 +31,15 @@ async def test_concurrent_checks_isolate_sessions():
         return r.type
     types = await asyncio.gather(*[one(i) for i in range(1, 8)])
     assert types.count("REJECTED") == 2 and types.count("RESULT") == 5   # i<3 的绿地率<30% 应被拦
+
+
+def test_file_lock_falls_back_when_platform_module_missing(tmp_path, monkeypatch):
+    """模拟 Windows（没有 fcntl）：文件锁拿不到就返回 False，不能把 ImportError 抛出去。"""
+    import sys
+    from infra.data_base import session_store
+
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    monkeypatch.setitem(sys.modules, "msvcrt", None)
+    with (tmp_path / "s.json").open("w", encoding="utf-8") as f:
+        assert session_store._flock_acquire(f) is False
+        session_store._flock_release(f)  # 释放同样不能抛

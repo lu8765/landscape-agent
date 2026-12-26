@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
+from typing import AsyncIterator, Mapping, MutableMapping
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -29,11 +29,14 @@ from .deps import close_deps, init_deps
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """进程生命周期：startup 装配依赖，shutdown 回收。"""
+    """进程生命周期：startup 装配依赖（先装钩子与中台绑定），shutdown 回收。"""
     deps = None
     try:
+        # 检测层的层内 hooks 与中台注册只在这里装一次；不装则挂点全是空转
+        from kernel.bootstrap import setup
+        setup()
         deps = init_deps()
-    except Exception as exc:
+    except (ImportError, OSError, RuntimeError, ValueError, KeyError) as exc:
         # 依赖装配失败不直接让进程退出：降级为无 LLM / 默认工具，
         # 让 /healthz 仍能响应，便于运维排查。规则表自检失败会在这里抛出。
         warning("lifespan_init_degraded", error=str(exc))
@@ -42,6 +45,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        try:
+            from kernel.bootstrap import shutdown
+            shutdown()
+        except (ImportError, OSError, RuntimeError, ValueError, KeyError) as exc:
+            warning("app_shutdown_center_failed", error=str(exc))
         close_deps()
         app.state.deps = None
         info("app_shutdown")
@@ -59,7 +67,7 @@ def _register_exception_handlers(app: FastAPI) -> None:
             status = int(status)
         except (TypeError, ValueError):
             status = 500
-        payload: dict[str, Any] = {"code": exc.code, "message": exc.message}
+        payload: Mapping[str, object] = {"code": exc.code, "message": exc.message}
         if exc.detail:
             payload["detail"] = exc.detail
         return JSONResponse(status_code=status, content=payload)
@@ -89,13 +97,13 @@ def _register_middleware(app: FastAPI) -> None:
     try:
         from .middleware.trace import TraceMiddleware
         app.add_middleware(TraceMiddleware)
-    except Exception as exc:                        # pragma: no cover - 可选件
+    except (ImportError, AttributeError) as exc:
         warning("middleware_trace_skipped", error=str(exc))
 
     try:
         from .middleware.rate_limit import RateLimitMiddleware
         app.add_middleware(RateLimitMiddleware)
-    except Exception as exc:                        # pragma: no cover - 可选件
+    except (ImportError, AttributeError) as exc:
         warning("middleware_rate_limit_skipped", error=str(exc))
 
 
@@ -115,32 +123,107 @@ def _register_health(app: FastAPI) -> None:
     """健康检查与就绪检查。readyz 要反映依赖真实状态，不能恒返回 ok。"""
 
     @app.get("/healthz")
-    async def healthz() -> dict:
+    async def healthz() -> Mapping[str, object]:
         return {"status": "ok"}
 
     @app.get("/readyz")
-    async def readyz() -> dict:
-        from .deps import get_deps
+    async def readyz():
+        from fastapi.responses import JSONResponse
+        from .deps import get_deps, PG_ERRORS
         try:
             deps = get_deps()
-        except Exception as exc:
-            return {"status": "degraded", "llm": False,
-                    "store_size": 0, "error": str(exc)[:200]}
+        except PG_ERRORS as exc:
+            return JSONResponse(status_code=503, content={
+                "status": "unavailable", "llm": False,
+                "store_size": 0, "error": str(exc)[:200]})
 
         store_size = 0
+        data_center: Mapping[str, object] = {"overall_stage": "unknown", "issues": 0}
         try:
-            from modules.agent.tools.spec_search import get_store
-            store_size = int(get_store().size)
-        except Exception:
-            pass
+            from kernel.registry import get_center
+            center = get_center()
+            if center is None:
+                return JSONResponse(status_code=503, content={
+                    "status": "unavailable", "llm": bool(deps.llm_enabled),
+                    "store_size": 0, "data_center": data_center,
+                    "error": "data_center 未装配"})
+            report = center.capability_report()
+            data_center = {
+                "overall_stage": report.overall_stage,
+                "issues": len(report.issues),
+                "libraries": {lib.name: lib.stage for lib in report.libraries},
+            }
+            store_size = int(center.knowledge.size)
+        except PG_ERRORS + (ImportError, ValueError, TypeError,
+                            AttributeError, KeyError) as exc:
+            return JSONResponse(status_code=503, content={
+                "status": "unavailable", "llm": bool(deps.llm_enabled),
+                "store_size": 0, "data_center": data_center,
+                "error": str(exc)[:200]})
 
-        return {"status": "ok",
-                "llm": bool(deps.llm_enabled),
-                "store_size": store_size,
-                "session_backend": deps.session_backend}
+        detection: Mapping[str, object] = {"policy_version": "", "rules": 0,
+                                           "metrics": {}}
+        try:
+            inspector = deps.inspector
+            capability = getattr(inspector, "capability", None)
+            if callable(capability):
+                detection = dict(capability())
+        except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
+            warning("readyz_detection_failed", error=str(exc))
+
+        embedding: Mapping[str, object] = {"status": "skipped", "detail": "未执行 embedding 探针"}
+        try:
+            health_getter = getattr(center, "embedding_health", None)
+            if callable(health_getter):
+                embedding = dict(health_getter())
+        except (AttributeError, TypeError, ValueError, RuntimeError, OSError) as exc:
+            warning("readyz_embedding_failed", error=str(exc))
+            embedding = {"status": "error", "detail": f"embedding 健康探针异常：{exc}"}
+
+        overall = str(data_center.get("overall_stage", "unknown"))
+        ready = overall in ("ready", "stale", "degraded") and int(detection.get("rules", 0) or 0) > 0
+        embedding_status = str(embedding.get("status", "unknown"))
+        degraded_reasons: list[str] = []
+        if embedding_status == "error":
+            degraded_reasons.append(
+                "embedding: " + str(embedding.get("detail", "embedding 不可用")))
+        if overall == "degraded":
+            degraded_reasons.append("data_center: overall_stage=degraded")
+        if not ready:
+            status = "unavailable"
+        elif degraded_reasons:
+            status = "degraded"
+        else:
+            status = "ok"
+        body: Mapping[str, object] = {
+            "status": status,
+            "llm": bool(deps.llm_enabled),
+            "store_size": store_size,
+            "session_backend": deps.session_backend,
+            "data_center": data_center,
+            "detection": detection,
+            "embedding": embedding,
+            "degraded_reasons": degraded_reasons,
+        }
+        if not ready:
+            return JSONResponse(status_code=503, content=dict(body))
+        return body
+
+    @app.get("/detection/status")
+    async def detection_status() -> Mapping[str, object]:
+        """检测中台可观测端点：策略版本、审计 sink、运行指标、最近挂点事件。"""
+        from .deps import get_deps
+        inspector = get_deps().inspector
+        capability = getattr(inspector, "capability", None)
+        body: MutableMapping[str, object] = dict(capability()) if callable(capability) else {}
+        hooks = getattr(inspector, "hooks", None)
+        events = getattr(hooks, "events", None)
+        if callable(events):
+            body["recent_events"] = list(events(20))
+        return body
 
     @app.get("/")
-    async def root() -> dict:
+    async def root() -> Mapping[str, object]:
         # 根路径自带服务信息；OpenAPI 由 FastAPI 原生 /openapi.json 提供
         return {"service": "landscape-agent", "docs": "/docs",
                 "health": "/healthz", "ready": "/readyz"}

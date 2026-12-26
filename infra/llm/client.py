@@ -1,15 +1,18 @@
 """LLM 客户端：OpenAI 兼容协议（DeepSeek / 通义 / Ollama 通用）。
 
-设计原则（承接 1-5 步）：
+文件后半部分是模型调用池（ModelPool）：业务只说「要哪个角色的模型」，
+不写模型名；角色 → 模型名的解析、超时、降级与留痕都在那里。
+
+设计原则：
 1. 依赖方向：infra 不 import modules / core，只被上层注入使用。
 2. 优雅降级：没配 key、没装 SDK、超时、任何异常 → 返回 None，
-   由调用方回退到模板话术。系统断网时必须与第 5 步行为一致。
+   由调用方回退到模板话术。
 3. 不抛异常到业务层：所有失败都在本文件内吞掉并记日志。
 """
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Optional, Protocol, runtime_checkable
+from typing import MutableMapping, Optional, Protocol, runtime_checkable
 
 from common.config import get_settings
 from common.logger import info, warning
@@ -18,20 +21,29 @@ from common.logger import info, warning
 _TIMEOUT = 30.0
 
 
+def _llm_errors() -> tuple[type[BaseException], ...]:
+    """模型 SDK 的错误类型；没装 SDK 时为空（只剩标准库错误）。"""
+    try:
+        import openai
+    except ImportError:
+        return ()
+    return (openai.APIError,)
+
+
+#: 调模型可能出的错：SDK 自身的错、网络、没装 SDK、解析返回值
+LLM_ERRORS = (ImportError, OSError, ValueError, TypeError, KeyError, IndexError, AttributeError) + _llm_errors()
+
+
 @runtime_checkable
 class LLMClient(Protocol):
     async def complete(self, system: str, user: str,
                        temperature: float = 0.2) -> Optional[str]:
-        """生成文本；任何失败返回 None，绝不抛异常。"""
-
-
-class NullLLM:
-    """空实现：未配置 LLM 时的默认注入对象，恒返回 None。"""
-
-    async def complete(self, system: str, user: str,
-                       temperature: float = 0.2) -> Optional[str]:
-        _ = (self, system, user, temperature)
+        """生成文本；默认空实现返回 None，任何失败也返回 None，绝不抛异常。"""
         return None
+
+
+class NullLLM(LLMClient):
+    """空实现：直接复用 LLMClient 的默认空实现，不调用模型，恒返回 None。"""
 
 
 class OpenAICompatLLM:
@@ -43,24 +55,12 @@ class OpenAICompatLLM:
         self._base_url = base_url.rstrip("/")
         self._model = model
         self._timeout = timeout
-        self._client: Any = None
-
-    def _get_client(self) -> Any:  # pragma: no cover
-        if self._client is None:
-            from openai import AsyncOpenAI
-            # 显式传命名参数，消掉形参未使用误报
-            self._client = AsyncOpenAI(
-                api_key=self._api_key,
-                base_url=self._base_url,
-            )
-        return self._client
 
     async def complete(self, system: str, user: str,
                        temperature: float = 0.2) -> Optional[str]:
         if not self._api_key:
             return None
 
-        client = self._get_client()
         # 显式绑定实例属性到局部变量，PyCharm 认“用了 self”→ 不再提示可为 static
         model = self._model
         timeout = self._timeout
@@ -71,54 +71,102 @@ class OpenAICompatLLM:
         ]
 
         try:
-            resp = await asyncio.wait_for(
-                client.chat.completions.create(
-                    model=model,
-                    messages=messages,  # noqa: type-ignore
-                    temperature=temperature,
-                    stream=False,
-                    extra_body={"thinking": {"type": "disabled"}},
-                ),
-                timeout=timeout,
-            )
+            # 每次调用新建并随用随关：SDK 客户端绑定事件循环，跨循环复用会报
+            # “Event loop is closed”（测试多循环、多 worker 都会踩到）
+            from openai import AsyncOpenAI
+
+            async with AsyncOpenAI(api_key=self._api_key, base_url=self._base_url) as client:
+                resp = await asyncio.wait_for(
+                    client.chat.completions.create(
+                        model=model,
+                        messages=messages,
+                        temperature=temperature,
+                        stream=False,
+                        extra_body={"thinking": {"type": "disabled"}},
+                    ),
+                    timeout=timeout,
+                )
             text = (resp.choices[0].message.content or "").strip()
             return text or None
         except asyncio.TimeoutError:
             warning("llm_timeout", model=model, timeout=timeout)
             return None
-        except Exception as exc:
+        except LLM_ERRORS as exc:
             warning("llm_failed", model=model, err=type(exc).__name__)
             return None
 
 
-import os
+def _text(value: object) -> str:
+    """安全取字符串：None/非字符串一律返回空串。"""
+    return value.strip() if isinstance(value, str) else ""
 
-def _as_text(v: Any) -> str:
-    """安全取字符串：FieldInfo/None/非字符串 一律返回空串。"""
-    if isinstance(v, str):
-        return v.strip()
-    return ""
+
+def _build_client(model: str) -> LLMClient:
+    """按给定模型名建客户端；没配 key 返回 NullLLM。"""
+    cfg = get_settings().llm
+    if not cfg.api_key:
+        info("llm_disabled", model=model, reason="no api key")
+        return NullLLM()
+    info("llm_enabled", base_url=cfg.base_url, model=model)
+    return OpenAICompatLLM(api_key=cfg.api_key, base_url=cfg.base_url,
+                           model=model, timeout=cfg.timeout)
+
 
 def build_llm() -> LLMClient:
-    s = get_settings()
-    llm_cfg = getattr(s, "llm", None)
-    api_key = (_as_text(_as_text(getattr(llm_cfg, "api_key", None)))
-              or os.getenv("LLM_API_KEY", "").strip()
-              or os.getenv("DEEPSEEK_API_KEY", "").strip())
-    if not api_key:
-        info("llm_disabled", reason="no api key")
-        return NullLLM()
-    base_url = (_as_text(getattr(llm_cfg, "base_url", None))
-               or os.getenv("LLM_BASE_URL", "").strip()
-               or "https://api.deepseek.com")
-    model = (_as_text(getattr(llm_cfg, "model", None))
-            or os.getenv("LLM_MODEL", "").strip()
-            or "deepseek-flash")
-    timeout_raw = getattr(llm_cfg, "timeout", None)
-    try:
-        timeout = float(timeout_raw) if timeout_raw else 30.0
-    except (TypeError, ValueError):
-        timeout = 30.0
-    info("llm_enabled", base_url=base_url, model=model)
-    return OpenAICompatLLM(api_key=api_key, base_url=base_url,
-                          model=model, timeout=timeout)
+    """按默认模型（LLM_MODEL）建客户端。"""
+    return _build_client(get_settings().llm.model)
+
+
+class ModelPool:
+    """按角色缓存客户端实例（建连成本只在首次）。"""
+
+    def __init__(self) -> None:
+        self._clients: MutableMapping[str, LLMClient] = {}
+
+    def for_role(self, role: str) -> LLMClient:
+        if role not in self._clients:
+            client = _build_client(self._model_name(role))
+            self._clients[role] = client
+            info("model_pool_bound", role=role, impl=type(client).__name__)
+        return self._clients[role]
+
+    async def complete(self, role: str, system: str, user: str,
+                       temperature: float = 0.2,
+                       timeout: Optional[float] = None) -> Optional[str]:
+        """按角色生成文本。超时/异常一律降级为 None，不把异常抛到业务层。"""
+        client = self.for_role(role)
+        try:
+            if timeout is None:
+                return await client.complete(system, user, temperature)
+            return await asyncio.wait_for(
+                client.complete(system, user, temperature), timeout=timeout)
+        except asyncio.TimeoutError:
+            warning("model_timeout", role=role, timeout=timeout)
+            return None
+        except (ConnectionError, OSError) as exc:
+            warning("model_network_error", role=role, error=str(exc))
+            return None
+
+    def _model_name(self, role: str) -> str:
+        """route 角色用路由模型（APP_ROUTER_MODEL），其余角色用默认模型（LLM_MODEL）。"""
+        s = get_settings()
+        if role == "route":
+            return s.app.router_model or s.llm.model
+        return s.llm.model
+
+
+_POOL: Optional[ModelPool] = None
+
+
+def get_pool() -> ModelPool:
+    """进程内单例。测试可 reset_pool() 后重新装配。"""
+    global _POOL
+    if _POOL is None:
+        _POOL = ModelPool()
+    return _POOL
+
+
+def reset_pool() -> None:
+    """复位（测试用）。"""
+    global _POOL
+    _POOL = None

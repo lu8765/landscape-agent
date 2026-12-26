@@ -3,6 +3,6 @@ services:
   app:
     environment:
       - APP_ENV=dev
-      - SESSION_BACKEND=memory
+      - POSTGRES_SESSION_BACKEND=memory
     volumes:
       - ./:/app

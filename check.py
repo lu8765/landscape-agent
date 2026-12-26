@@ -95,13 +95,15 @@ def l6_pgvector() -> bool:
         print("  SKIP（POSTGRES_VECTOR_BACKEND=local，LocalVectorStore 兜底）")
         return True
 
-    from infra.data_center.vector_store import PgVectorStore
-    from modules.agent.tools.spec_search import get_store
+    from kernel.registry import get_center
 
-    store = get_store()
-    print(f"  当前 store -> {type(store).__name__}")
-    if not isinstance(store, PgVectorStore):
-        raise AssertionError("配置为 pgvector，但实际 store 不是 PgVectorStore")
+    center = get_center()
+    knowledge = getattr(center, "knowledge", None) if center is not None else None
+    store = getattr(knowledge, "_store", None)
+    backend_name = getattr(store, "backend_name", "")
+    print(f"  当前 knowledge store -> {type(store).__name__} backend={backend_name}")
+    if backend_name != "pg":
+        raise AssertionError("配置为 pgvector，但当前知识库后端不是 pg")
 
     import psycopg
     with psycopg.connect(pg.psycopg_dsn) as conn, conn.cursor() as cur:

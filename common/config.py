@@ -1,4 +1,4 @@
-﻿"""步骤 1：全局配置。
+"""步骤 1：全局配置。
 
 读取顺序：环境变量 > .env 文件 > 类内默认值。
 真实密钥只放 .env（已 gitignore），仓库里只有 .env.example。
@@ -14,9 +14,9 @@ import os
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Mapping
 
-from pydantic import Field, field_validator,BaseModel
+from pydantic import Field, BaseModel
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # 项目根目录（本文件 = 根目录/common/config.py）
@@ -53,7 +53,8 @@ class PostgresSettings(BaseSettings):
     # 向量表 / 集合名
     collection: str = "landscape_specs"
 
-    vector_backend: str = "local"
+    #: 数据中台统一使用 PostgreSQL + pgvector；local 仅保留给离线测试与迁移工具
+    vector_backend: str = "pgvector"
 
     #: 限流：窗口秒数 / 单进程窗口内最大请求数。健康检查与文档不计入。
     rate_limit_window: int = 60
@@ -66,7 +67,7 @@ class PostgresSettings(BaseSettings):
     @property
     def use_pgvector(self) -> bool:
         """是否走 pgvector；False 时用本地降级后端。"""
-        return self.vector_backend.lower() == "pgvector"
+        return self.vector_backend.lower() in ("pg", "pgvector")
 
     @property
     def use_pg_session(self) -> bool:
@@ -142,17 +143,22 @@ class AppSettings(BaseSettings):
     log_level: str = "INFO"
     # 规范 PDF / 切片缓存目录
     specs_dir: Path = ROOT_DIR / "data" / "specs"
-    # 意图路由（步骤 5 用，先占位）
-    router_model: str = "gpt-4o-mini"
+    # 路由提议用的小模型（模型池 route 角色）；规则判不了时才问它
+    router_model: str = Field(default="", alias="ROUTER_MODEL")
+    # 路由提议的最低置信度，低于它视为「模型也没把握」，按反问处理
+    route_confidence_threshold: float = 0.6
+    # 连续反问上限，超过先按现有信息给一版
     clarify_max_round: int = 3
+    # 输出体检不过时 opinion 节点最多重试次数（执行核唯一配置来源）
+    opinion_max_retry: int = 1
 
 class EmbeddingSettings(BaseSettings):
     """百炼 text-embedding-v4。独立读取 EMBEDDING_*，缺省回退 DASHSCOPE_*。"""
     model_config = SettingsConfigDict(env_prefix="EMBEDDING_", extra="ignore")
     provider: str = "bailian"
     api_key: str = Field(default="", alias="DASHSCOPE_API_KEY")
-    base_url: str = Field(default="", alias="DASHSCOPE_BASE_URL")
-    model: str = "text-embedding-v4"
+    base_url: str = Field(default="", alias="EMBEDDING_BASE_URL")
+    model: str = Field(default="", alias="EMBEDDING_MODEL")
     dim: int = 1024
     batch_size: int = 10
 
@@ -163,14 +169,33 @@ class RerankSettings(BaseSettings):
     provider: str = "bailian"
     api_key: str = Field(default="", alias="DASHSCOPE_API_KEY")
     base_url: str = Field(default="", alias="RERANK_BASE_URL")
-    model: str = "qwen3-rerank"
+    model: str =  Field(default="", alias="RERANK_MODEL")
     top_n: int = 5
 
-class LLMSettings(BaseModel):
-    api_key: str =Field(default="", alias="LLM_API_KEY")
+class LLMSettings(BaseSettings):
+    """LLM 连接配置：env_prefix=LLM_，读取 .env / 环境变量。"""
+
+    model_config = SettingsConfigDict(env_prefix="LLM_", extra="ignore")
+
+    api_key: str = Field(default="", alias="LLM_API_KEY")
     base_url: str = Field(default="", alias="LLM_BASE_URL")
-    model: str = "deepseek-flash"
+    model: str = Field(default="", alias="LLM_MODEL")
     timeout: float = 30.0
+
+
+class SessionSettings(BaseSettings):
+    """会话热缓存与长期归档策略。env_prefix=SESSION_。"""
+
+    model_config = SettingsConfigDict(env_prefix="SESSION_", extra="ignore")
+
+    #: working_cache 空闲多久视为过期（秒），过期先归档再清缓存
+    cache_ttl_seconds: int = 1800
+    #: 缓存里累计多少轮必须先归档到 turns/summaries
+    flush_turns: int = 6
+    #: 长期原话保存天数（0 表示不自动清理）
+    retention_days: int = 180
+    #: 每个会话最多保留多少版摘要
+    keep_summaries: int = 5
 
 
 @dataclass(frozen=True)
@@ -182,6 +207,7 @@ class Settings:
     embedding: EmbeddingSettings = field(default_factory=EmbeddingSettings)
     rerank: RerankSettings = field(default_factory=RerankSettings)
     llm: LLMSettings = field(default_factory=LLMSettings)
+    session: SessionSettings = field(default_factory=SessionSettings)
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -189,7 +215,7 @@ class Settings:
         extra="ignore",  # 防止 .env 里多余变量报错
     )
 
-    def summary(self) -> Dict[str, str]:
+    def summary(self) -> Mapping[str, str]:
         return {
             "env": self.app.env,
             "db": self.postgres.masked(),
@@ -203,23 +229,3 @@ class Settings:
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     return Settings()
-
-
-# ---------------------------------------------------------------- 行业槽位
-# 槽位 = 一次合规检查必须凑齐的输入。路由层问、检测层校验，共用同一份定义。
-LANDSCAPE_SLOTS: Tuple[str, ...] = (
-    "project_type",   # 项目类型：居住区 / 公园 / 道路 / 商业
-    "city",           # 所在城市（决定地方标准）
-    "green_area",     # 绿地面积 m²
-    "total_area",     # 用地总面积 m²
-    "green_rate",     # 绿地率（可由 green_area/total_area 算出）
-)
-
-# 槽位 -> 反问话术。反问必须具体到「缺哪个、为什么要」，不能只说"信息不足"。
-SLOT_QUESTIONS: Dict[str, str] = {
-    "project_type": "这个项目属于哪一类（居住区／公园／道路绿地／商业办公）？不同类别适用的绿地率下限不一样。",
-    "city": "项目在哪个城市？地方标准可能比国标更严。",
-    "green_area": "绿地面积是多少平方米？",
-    "total_area": "用地总面积是多少平方米？有它和绿地面积就能核算绿地率。",
-    "green_rate": "设计绿地率是多少（%）？",
-}

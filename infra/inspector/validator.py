@@ -1,62 +1,176 @@
-"""步骤 2：检测中台（监理方）—— 提取数值 → 比对规则 → 打回。
+"""检测中台核心：通用检测内核 + 可注入策略包 / 钩子 / 审计。
 
-三层职责
---------
-1. inspect():  对一组 facts 跑全表规则，返回 (是否通过, 违规列表)
-2. missing_required(): 关键槽位缺失 -> 不进规则，直接要求补料（这是「反问」的依据）
-3. validate_output(): 对 LLM 初稿做溯源/幻觉检查（步骤 6 的 detect_check 复用）
+职责边界（高内聚）：
+    contracts  纯数据结构
+    hooks      实例级挂点
+    audit      trace/metrics/sink
+    rules      策略加载与单条规则判定
+    validator  组合以上三者的 Inspector（对外唯一门面）
 
-为什么不把「缺字段」当违规：
-    缺数据 ≠ 不合规。缺数据应该反问，不合规才打回，两者话术完全不同。
+本文件不 import common / kernel / modules，可整体拷到其它 Agent 项目复用。
 """
 from __future__ import annotations
 
+import logging
 import re
-from typing import Dict, List, Optional, Sequence, Tuple
+import time
+from typing import Mapping, Sequence
 
-from common.config import SLOT_QUESTIONS, LANDSCAPE_SLOTS
-from common.logger import trace
-from common.types import SpecHit, Violation
+from .audit import AuditPlane
+from .contracts import CheckResult, RuleOutcome, Violation
+from .hooks import HookBus
+from .rules import DEFAULT_POLICY_PATH, Rule, get_num, load_policy, validate_rule_table
 
-from .rules import RULES, Rule, get_num, validate_rule_table
+_log = logging.getLogger(__name__)
+
+
+def _norm_num(value: str) -> str:
+    """数值归一化：30.0 / 30.00 / 30 → '30'。"""
+    try:
+        return str(float(value)).rstrip("0").rstrip(".")
+    except ValueError:
+        return value
+
+
+def _field(obj: object, name: str, default: str = "") -> str:
+    """兼容对象属性与 Mapping 两种来源，不依赖具体 SpecHit 类型。"""
+    if isinstance(obj, Mapping):
+        value = obj.get(name, default)
+        return default if value is None else str(value)
+    value = getattr(obj, name, default)
+    return default if value is None else str(value)
+
+
+def _plain_clause(clause_id: str) -> str:
+    text = (clause_id or "").strip().strip("《》 ")
+    if not text or text == "-":
+        return ""
+    if " " in text:
+        return text.rsplit(None, 1)[-1].strip()
+    return text
+
+
+def _allowed_clauses(sources: Sequence[object]) -> set[str]:
+    """允许引用的条号：命中条文自身条号 + 正文里交叉引用的条号。"""
+    allow: set[str] = set()
+    for source in sources:
+        own = _plain_clause(_field(source, "clause_id"))
+        if own:
+            allow.add(own)
+        content = _field(source, "content")
+        for ref in re.findall(r"(?<![\d.])(\d{1,2}(?:\.\d{1,2}){1,4})\s*条", content):
+            allow.add(_plain_clause(ref))
+    return allow
 
 
 class Inspector:
-    def __init__(self, rules: Optional[Sequence[Rule]] = None,
-                 strict: bool = True) -> None:
-        self.rules: List[Rule] = list(rules if rules is not None else RULES)
-        self.strict = strict          # strict=True 时 WARN 也算不通过
-        problems = validate_rule_table(self.rules)
-        if problems:
-            raise ValueError("规则表自检失败：" + "; ".join(problems))
+    """检测中台门面：输入侧规则校验、缺料反问、输出侧溯源体检。"""
+
+    def __init__(self, rules: Sequence[Rule] | None = None,
+                 strict: bool = True,
+                 slot_questions: Mapping[str, str] | None = None,
+                 policy_path: object = None,
+                 audit: AuditPlane | None = None,
+                 hooks: HookBus | None = None) -> None:
+        if rules is not None:
+            self.rules = list(rules)
+            self.policy_version = "custom"
+            self.policy_checksum = ""
+            self.policy_source = "custom"
+            problems = validate_rule_table(self.rules)
+            if problems:
+                raise ValueError("规则表自检失败：" + "; ".join(problems))
+        else:
+            pack = load_policy(policy_path if policy_path is not None else DEFAULT_POLICY_PATH)
+            self.rules = list(pack.rules)
+            self.policy_version = pack.version
+            self.policy_checksum = pack.checksum
+            self.policy_source = pack.source
+        self.strict = strict
+        self.slot_questions: dict[str, str] = dict(slot_questions or {})
+        self.hooks = hooks or HookBus()
+        self.audit = audit or AuditPlane()
+        self._plain_rules: dict[str, str] = {}
+        self._index_rules()
 
     # ------------------------------------------------------------ 主入口
-    def inspect(self, facts: Dict[str, object]) -> Tuple[bool, List[Violation]]:
-        """跑全表。返回 (passed, violations)。"""
-        violations: List[Violation] = []
+
+    def check(self, facts: Mapping[str, object], *, session_id: str = "default",
+              trace_id: str = "", record: bool = True) -> CheckResult:
+        """跑完整策略包，返回 CheckResult（含逐条 outcome 与审计信息）。"""
+        started = time.perf_counter()
+        outcomes: list[RuleOutcome] = []
         for rule in self.rules:
             try:
-                v = rule.check(facts)
-            except Exception as exc:                       # 单条规则坏了不拖垮整体
-                violations.append(Violation(
+                outcome = rule.evaluate(facts)
+            except (KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
+                outcome = RuleOutcome(
                     rule_id=rule.rule_id, clause_id=rule.clause_id,
-                    level="WARN", message=f"规则执行异常（{exc}），已跳过",
-                ))
+                    title=rule.title, level="WARN", status="error",
+                    message=f"规则执行异常（{exc}），已跳过",
+                )
+            if outcome.status != "skip":
+                outcomes.append(outcome)
+
+        violations: list[Violation] = []
+        for outcome in outcomes:
+            if outcome.status not in ("violation", "error", "hint"):
                 continue
-            if v:
-                violations.append(v)
+            violations.append(Violation(
+                rule_id=outcome.rule_id,
+                clause_id=outcome.clause_id or "-",
+                level=outcome.level,
+                message=outcome.message,
+                actual=outcome.actual,
+                expected=(outcome.display or
+                          (f"{outcome.expected}{outcome.unit}"
+                           if outcome.expected is not None else None)),
+                basis=outcome.basis,
+                policy_version=self.policy_version,
+            ))
+
+        latency_ms = round((time.perf_counter() - started) * 1000, 3)
         passed = self._passed(violations)
-        trace.log_check(passed=passed,
-                        rule_ids=[v.rule_id for v in violations],
-                        latency_ms=0.0, strict=self.strict)
-        return passed, violations
+        checks_run = sum(1 for o in outcomes if o.judged)
+        skipped = tuple(o.rule_id for o in outcomes if o.status in ("missing", "error"))
+        result = CheckResult(
+            passed=passed,
+            violations=tuple(violations),
+            outcomes=tuple(outcomes),
+            checks_run=checks_run,
+            policy_version=self.policy_version,
+            policy_checksum=self.policy_checksum,
+            latency_ms=latency_ms,
+            skipped=skipped,
+        )
+        if record:
+            self.audit.record_run(result, session_id=session_id, trace_id=trace_id,
+                                  facts=facts, policy_source=self.policy_source)
+        return result
+
+    def inspect(self, facts: Mapping[str, object], *,
+                session_id: str = "default", trace_id: str = "") -> tuple[bool, list[Violation]]:
+        """兼容入口：返回 (passed, violations)。"""
+        result = self.check(facts, session_id=session_id, trace_id=trace_id)
+        return result.passed, list(result.violations)
 
     def check_one(self, rule_id: str,
-                  facts: Dict[str, object]) -> Optional[Violation]:
-        """单条规则校验：单测与「定点复查」用。"""
-        for r in self.rules:
-            if r.rule_id == rule_id:
-                return r.check(facts)
+                  facts: Mapping[str, object]) -> Violation | None:
+        """单条规则校验：单测与定点复查用。"""
+        for rule in self.rules:
+            if rule.rule_id != rule_id:
+                continue
+            outcome = rule.evaluate(facts)
+            if outcome.status not in ("violation", "error", "hint"):
+                return None
+            return Violation(
+                rule_id=outcome.rule_id, clause_id=outcome.clause_id or "-",
+                level=outcome.level, message=outcome.message,
+                actual=outcome.actual,
+                expected=outcome.display or (
+                    f"{outcome.expected}{outcome.unit}" if outcome.expected is not None else None),
+                basis=outcome.basis, policy_version=self.policy_version,
+            )
         return None
 
     def _passed(self, violations: Sequence[Violation]) -> bool:
@@ -67,89 +181,139 @@ class Inspector:
         return True
 
     # ------------------------------------------------------------ 反问依据
-    def missing_required(self, facts: Dict[str, object],
-                         slots: Optional[Sequence[str]] = None) -> List[str]:
-        """缺料判定。slots=None 用按需策略：项目类型必填；涉及面积时才要用地总面积。"""
-        if slots is None:
-            slots = ["project_type"]
-            if any(get_num(facts, k) is not None
-                   for k in ("green_area", "total_area", "green_rate")):
-                slots = ["project_type", "total_area"]
-        missing: List[str] = []
-        for s in slots:
-            val = facts.get(s)
-            if s == "project_type" and not str(val or "").strip():
-                # 用户给了面积/绿地率，默认按居住区口径核算，不再追问项目类型
-                if get_num(facts, "green_rate") is not None or (
-                        get_num(facts, "green_area") and get_num(facts, "total_area")):
-                    continue
-            if val is None or (isinstance(val, str) and not val.strip()):
-                missing.append(s)
-        # 绿地率可由面积推导，两个都有就不算缺
-        if "green_rate" in missing:
-            if get_num(facts, "green_area") and get_num(facts, "total_area"):
-                missing = [m for m in missing if m != "green_rate"]
+
+    def missing_required(self, facts: Mapping[str, object],
+                         slots: Sequence[str] | None = None) -> list[str]:
+        """缺料判定：缺数据 ≠ 不合规。项目类型必填；有绿地面积就要总面积。"""
+        want = list(slots) if slots is not None else ["project_type"]
+        if ("total_area" not in want
+                and get_num(facts, "green_area") is not None
+                and get_num(facts, "total_area") is None):
+            want.append("total_area")
+
+        missing = [s for s in want if self._blank(facts.get(s))]
+        computable = (get_num(facts, "green_area") is not None
+                      and get_num(facts, "total_area") is not None)
+        if computable or get_num(facts, "green_rate") is not None:
+            missing = [m for m in missing if m != "project_type"]
+        if computable:
+            missing = [m for m in missing if m != "green_rate"]
+        if get_num(facts, "green_area") is not None and "total_area" in missing:
+            missing.sort(key=lambda m: 0 if m == "total_area" else 1)
         return missing
 
+    @staticmethod
+    def _blank(value: object) -> bool:
+        return value is None or (isinstance(value, str) and not value.strip())
+
     def ask_for(self, missing: Sequence[str], limit: int = 1) -> str:
-        """把缺失槽位拼成一句反问；默认一次只问 1 项，避免劝退用户。"""
         if not missing:
             return ""
         head = list(missing)[:limit]
-        return " ".join(SLOT_QUESTIONS.get(s, f"请补充「{s}」。") for s in head)
+        return " ".join(self.slot_questions.get(s, f"请补充「{s}」。") for s in head)
 
     # ------------------------------------------------------------ 输出体检
-    def validate_output(self, draft: str,
-                        sources: Sequence[SpecHit]) -> Tuple[bool, List[Violation]]:
-        """初稿体检（纯规则版，不依赖 LLM）：
-            a) 引用了条文号，就必须能在检索结果里找到 —— 防编造条号
-            b) 出现「规范规定/标准规定」却没有一条来源 —— 防无源断言
-            c) 初稿里出现的数值，若来源条文里有数值，不得与来源冲突
-        """
-        vs: List[Violation] = []
-        src_blob = "\n".join(f"{h.clause_id} {h.content}" for h in sources)
 
-        # 精确引用「标准号+条号」必须能在检索结果里找到，防编造条号
-        src_flat = re.sub(r"[\s第条]", "", src_blob)
-        pat = (r"((?:GB|JGJ|CJJ|DB)\s?/?\s?[A-Z]{0,4}\s?\d{3,5}"
-               r"(?:\s?[-—]\s?\d{2,4})?)\s*(?:第)?\s*(\d+(?:\.\d+){1,4})")
-        for std, num in re.findall(pat, draft):
-            if re.sub(r"\s+", "", std) + num not in src_flat:
+    def validate_output(self, draft: str,
+                        hits: Sequence[object] | None = None) -> tuple[bool, list[Violation]]:
+        """初稿体检：条号/标准号/限值必须能在检索来源中找到，防编造与篡改。"""
+        vs: list[Violation] = []
+        text = draft or ""
+        src = list(hits or ())
+        src_text = "\n".join(
+            f"{_field(h, 'clause_id')} {_field(h, 'content')} {_field(h, 'source')}"
+            for h in src
+        )
+        src_flat = re.sub(r"[\s《》]", "", src_text)
+
+        allow_clauses = _allowed_clauses(src)
+        pat = (r"((?:GB|JGJ|CJJ|DB)\s?/?\s?[A-Z]{0,4}\s?\d{2,5}"
+               r"(?:\s?[-—]\s?\d{2,4})?)[》\s]*(?:第)?\s*(\d+(?:\.\d+){1,4})")
+        for std, num in re.findall(pat, text):
+            if re.sub(r"\s+", "", std) not in src_flat:
+                vs.append(Violation(
+                    rule_id="OUT-001", clause_id=f"{std} {num}", level="FATAL",
+                    message=f"初稿引用了《{std}》，但检索结果中没有该标准，疑似编造",
+                ))
+            elif _plain_clause(num) not in allow_clauses:
                 vs.append(Violation(
                     rule_id="OUT-001", clause_id=f"{std} {num}", level="FATAL",
                     message=f"初稿引用了《{std}》第{num}条，但检索结果中没有该条文，疑似编造",
                 ))
-        if not sources and re.search(r"(规范|标准|条文|GB|CJJ)\s*(规定|要求|应)", draft):
+        if not src and re.search(r"(规范|标准|条文|GB|CJJ)\s*(规定|要求|应)", text):
             vs.append(Violation(
                 rule_id="OUT-002", clause_id="-", level="FATAL",
                 message="初稿出现规范性断言，但没有任何检索来源支撑",
             ))
-
-        for num in re.findall(r"(\d+(?:\.\d+)?)\s*(?:%|㎡|平方米|米|m)", draft):
-            if num not in src_blob:
-                continue
+        allow_nums = {_norm_num(n) for n in re.findall(r"\d+(?:\.\d+)?", src_text)}
+        for num in re.findall(
+                r"(?:不应低于|不宜低于|不得低于|不低于|不应大于|不应超过|不应小于)"
+                r"\s*(\d+(?:\.\d+)?)\s*[%％]", text):
+            if _norm_num(num) not in allow_nums:
+                vs.append(Violation(
+                    rule_id="OUT-003", clause_id="-", level="FATAL",
+                    message=f"初稿声称规范限值为 {num}%，但检索来源中没有该数值，疑似编造",
+                ))
         return self._passed(vs), vs
 
-    # ------------------------------------------------------------ 可读性
+    # ------------------------------------------------------------ 可观测与辅助
+
     def explain(self, violations: Sequence[Violation]) -> str:
         if not violations:
             return "未发现问题。"
-        lines: List[str] = []
-        fatal = [v for v in violations if v.level == "FATAL"]
-        warn = [v for v in violations if v.level == "WARN"]
-        if fatal:
-            lines.append(f"【硬性不合规 {len(fatal)} 项，需修改】")
+        lines: list[str] = []
+        for level, head in (("FATAL", "【硬性不合规，需修改】"),
+                            ("WARN", "【风险提示】"),
+                            ("INFO", "【提示（无国标硬性依据）】")):
+            group = [v for v in violations if v.level == level]
+            if not group:
+                continue
+            lines.append(head)
             lines += [f"  · [{v.rule_id}] {v.message}（依据 {v.clause_id}）"
-                      for v in fatal]
-        if warn:
-            lines.append(f"【风险提示 {len(warn)} 项】")
-            lines += [f"  · [{v.rule_id}] {v.message}（依据 {v.clause_id}）"
-                      for v in warn]
+                      for v in group]
         return "\n".join(lines)
 
+    def anchor_clause(self, metric: str) -> str:
+        """指标对应的锚点条号（供检索补检使用），不参与判定。"""
+        return self._plain_rules.get(metric, "")
 
-# 模块级单例：全项目共用一份规则表
-_default: Optional[Inspector] = None
+    def capability(self) -> Mapping[str, object]:
+        return {
+            "policy_version": self.policy_version,
+            "policy_checksum": self.policy_checksum,
+            "policy_source": self.policy_source,
+            "rules": len(self.rules),
+            "strict": self.strict,
+            "audit": self.audit.snapshot(),
+        }
+
+    def metrics(self) -> Mapping[str, object]:
+        return self.audit.metrics.snapshot()
+
+    def close(self) -> None:
+        self.audit.close()
+
+    def reload_policy(self, policy_path: object = None) -> None:
+        """策略热更新：重新加载策略文件并替换规则表。"""
+        pack = load_policy(policy_path if policy_path is not None else DEFAULT_POLICY_PATH)
+        self.rules = list(pack.rules)
+        self.policy_version = pack.version
+        self.policy_checksum = pack.checksum
+        self.policy_source = pack.source
+        self._index_rules()
+
+    def _index_rules(self) -> None:
+        """建立 指标→锚点条号 索引（同一指标取第一条非提示规则）。"""
+        self._plain_rules = {}
+        for rule in self.rules:
+            if rule.metric and rule.kind != "hint" and rule.metric not in self._plain_rules:
+                plain = _plain_clause(rule.clause_id)
+                if plain:
+                    self._plain_rules[rule.metric] = plain
+
+
+# 兼容旧入口：默认检测器（默认策略 + 无 sink 审计）
+_default: Inspector | None = None
 
 
 def get_inspector(strict: bool = True) -> Inspector:
@@ -159,7 +323,8 @@ def get_inspector(strict: bool = True) -> Inspector:
     return _default
 
 
-def inspect(facts: Dict[str, object]) -> Tuple[bool, List[Violation]]:
+def inspect(facts: Mapping[str, object]) -> tuple[bool, list[Violation]]:
     return get_inspector().inspect(facts)
 
 
+__all__ = ["Inspector", "get_inspector", "inspect"]

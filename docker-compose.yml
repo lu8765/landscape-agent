@@ -4,14 +4,11 @@
 #   docker compose --profile tools up -d # 额外起 pgAdmin
 #   docker compose -f docker-compose.yml -f docker-compose.override.yml up   # 本地开发
 #
-# 会话后端说明（重要）
-#   SESSION_BACKEND=memory  → 文件落盘 data/sessions，单副本可用，多副本不共享
-#   SESSION_BACKEND=postgres→ 走 LangGraph checkpointer，多副本共享，需 PG 就绪
-#   默认这里配 postgres，因为 compose 已经起了 PG；单机试跑可改成 memory 并
-#   去掉 depends_on 的 healthcheck 依赖。
+# 数据中台会话库固定走 PostgreSQL（dc_sessions schema：热缓存 + 原话/摘要）；
+# POSTGRES_SESSION_BACKEND 只控制 LangGraph 图快照 checkpointer，不影响会话槽位。
+#   默认 memory：不额外依赖 langgraph-checkpoint-postgres（当前 requirements 未列）。
 #
-# 向量库：默认 local（data/vector_store.json，随镜像带 28 条 GB 55014 条文）。
-#   切 pgvector 需 VECTOR_BACKEND=pgvector 且 PG 已装 pgvector 扩展。
+# 数据中台：业务/技能/会话/知识向量统一落 PostgreSQL，不再挂载本地数据卷。
 
 services:
   app:
@@ -30,19 +27,17 @@ services:
       - APP_RELOAD=0                      # 容器内强制关闭（见 Dockerfile 注释 3）
       - APP_HOST=0.0.0.0
       - APP_PORT=8000
-      - SESSION_BACKEND=${SESSION_BACKEND:-postgres}
+      - POSTGRES_SESSION_BACKEND=${POSTGRES_SESSION_BACKEND:-memory}
       - POSTGRES_HOST=postgres
       - POSTGRES_PORT=5432
       - POSTGRES_DB=${POSTGRES_DB:-LandscapeAgent}
       - POSTGRES_USER=${POSTGRES_USER:-postgres}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-postgres}
-      - VECTOR_BACKEND=${VECTOR_BACKEND:-local}
+      - POSTGRES_VECTOR_BACKEND=${POSTGRES_VECTOR_BACKEND:-pgvector}
     depends_on:
       postgres:
         condition: service_healthy
     volumes:
-      # 会话/向量库落盘：容器重启不丢；换条文只需重建镜像或挂载覆盖
-      - ./data/sessions:/app/data/sessions
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/healthz || exit 1"]
       interval: 30s

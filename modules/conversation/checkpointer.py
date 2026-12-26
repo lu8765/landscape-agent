@@ -23,9 +23,22 @@
 from __future__ import annotations
 
 import threading
-from typing import Any, Dict, Optional
+from typing import Optional
 
+from common.config import get_settings
 from common.logger import info, warning
+
+
+def _pg_errors() -> tuple[type[BaseException], ...]:
+    try:
+        from psycopg import Error
+    except ImportError:
+        return ()
+    return (Error,)
+
+
+_CP_ERRORS = (ImportError, OSError, TypeError, ValueError,
+              RuntimeError, AttributeError, KeyError) + _pg_errors()
 
 
 class MemoryCheckpointer:
@@ -35,17 +48,17 @@ class MemoryCheckpointer:
     """
 
     def __init__(self) -> None:
-        self._blob: Dict[str, Any] = {}
+        self._blob: dict[str, object] = {}
         self._lock = threading.RLock()
 
     def setup(self) -> None:
         return None
 
-    def put(self, key: str, value: Any) -> None:
+    def put(self, key: str, value: object) -> None:
         with self._lock:
             self._blob[key] = value
 
-    def get(self, key: str) -> Optional[Any]:
+    def get(self, key: str) -> Optional[object]:
         with self._lock:
             return self._blob.get(key)
 
@@ -54,7 +67,7 @@ class MemoryCheckpointer:
             self._blob = {}
 
     @property
-    def lg(self) -> Any:
+    def lg(self) -> Optional[object]:
         """langgraph 侧 checkpointer。内存模式下给 None（不启用持久化）。"""
         return None
 
@@ -73,7 +86,7 @@ class PostgresCheckpointer:
 
     def __init__(self, dsn: str) -> None:
         self._dsn = dsn
-        self._saver: Any = None
+        self._saver: Optional[object] = None
         self._lock = threading.RLock()
         self._ready = False
 
@@ -89,23 +102,23 @@ class PostgresCheckpointer:
                 self._saver = saver
                 self._ready = True
                 info("checkpointer_pg_ready", note="checkpoint 表已就绪")
-            except Exception as exc:
+            except _CP_ERRORS as exc:
                 warning("checkpointer_pg_unavailable",
                         error=str(exc), note="降级为内存 checkpointer")
                 self._ready = False
 
-    def put(self, key: str, value: Any) -> None:
+    def put(self, key: str, value: object) -> None:
         """图快照写入由 langgraph 自行管理；这里只保证接口一致。"""
         return None
 
-    def get(self, key: str) -> Optional[Any]:
+    def get(self, key: str) -> Optional[object]:
         return None
 
     def clear(self) -> None:
         return None
 
     @property
-    def lg(self) -> Any:
+    def lg(self) -> Optional[object]:
         """langgraph compile(checkpointer=) 需要的对象；未就绪给 None。"""
         if not self._ready:
             return None
@@ -116,12 +129,12 @@ class PostgresCheckpointer:
         return "postgres" if self._ready else "memory(degraded)"
 
 
-_singleton: Optional[Any] = None
+_singleton: Optional[object] = None
 _init_lock = threading.RLock()
 
 
-def get_checkpointer() -> Any:
-    """进程级单例。按配置选择后端，PG 不可用时静默降级内存。"""
+def get_checkpointer() -> object:
+    """进程级单例。按配置选择后端，PG 不可用时降级内存并记录 warning。"""
     global _singleton
     if _singleton is not None:
         return _singleton
@@ -131,16 +144,15 @@ def get_checkpointer() -> Any:
         try:
             pg = get_settings().postgres
             backend = (getattr(pg, "session_backend", "memory") or "memory").lower()
-        except Exception:
+        except (AttributeError, TypeError, ValueError):
             backend = "memory"
         if backend == "postgres":
             try:
-                from common.config import get_settings as _gs
-                inst = PostgresCheckpointer(_gs().postgres.psycopg_dsn)
+                inst = PostgresCheckpointer(get_settings().postgres.psycopg_dsn)
                 inst.setup()
                 _singleton = inst
                 return _singleton
-            except Exception as exc:
+            except _CP_ERRORS as exc:
                 warning("checkpointer_init_failed",
                         error=str(exc), note="降级为内存 checkpointer")
         _singleton = MemoryCheckpointer()
@@ -153,8 +165,10 @@ def reset_checkpointer() -> None:
     with _init_lock:
         if _singleton is not None:
             try:
-                _singleton.clear()
-            except Exception:
+                clear = getattr(_singleton, "clear", None)
+                if callable(clear):
+                    clear()
+            except (OSError, RuntimeError, TypeError, ValueError):
                 pass
         _singleton = None
 

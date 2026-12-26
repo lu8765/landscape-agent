@@ -27,6 +27,19 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional
 
+
+def _pg_errors() -> tuple[type[BaseException], ...]:
+    """PG 驱动的错误类型；没装驱动时为空（只剩标准库错误）。"""
+    try:
+        from psycopg import Error
+    except ImportError:
+        return ()
+    return (Error,)
+
+
+#: 装配 / 建表时可能出的错：配置、驱动、连接、建表 SQL
+PG_ERRORS = (OSError, RuntimeError, ValueError, KeyError, AttributeError) + _pg_errors()
+
 from common.logger import info, warning
 
 #: 懒加载的模块级单例容器。None 表示尚未初始化。
@@ -57,11 +70,12 @@ class Deps:
 
 
 def _build_llm() -> object:
-    """装配 LLM。失败不致命：降级 NullLLM，意见节点走确定性模板。"""
+    """装配 LLM：从模型池按 chat 角色取（模型名在池里管，这里不认模型名）。
+    失败不致命：降级 NullLLM，意见节点走确定性模板。"""
     try:
-        from infra.llm.client import build_llm
-        return build_llm()
-    except Exception as exc:                       # pragma: no cover - 降级分支
+        from infra.llm.client import get_pool
+        return get_pool().for_role("chat")
+    except (ImportError, OSError, ValueError, KeyError) as exc:                       # pragma: no cover - 降级分支
         warning("deps_llm_build_failed", error=str(exc))
         return _null_llm()
 
@@ -85,10 +99,12 @@ def _build_tools() -> object:
 
 
 def _build_inspector() -> object:
-    """装配检测中台。规则表自检失败会抛 ValueError，此处不吞——
-    规则表坏了属于启动期硬错误，应该让服务起不来。"""
-    from infra.inspector.validator import Inspector
-    return Inspector()
+    """复用注册表里的检测中台单例，避免 API 与内核各建一套钩子/审计。"""
+    from kernel.registry import get_inspector
+    inspector = get_inspector()
+    if inspector is None:
+        raise RuntimeError("检测中台未装配")
+    return inspector
 
 
 def _build_checkpointer() -> object:
@@ -96,7 +112,7 @@ def _build_checkpointer() -> object:
     try:
         from modules.conversation.checkpointer import get_checkpointer
         return get_checkpointer()
-    except Exception as exc:                       # pragma: no cover - 降级分支
+    except PG_ERRORS as exc:                       # pragma: no cover - 降级分支
         warning("deps_checkpointer_fallback", error=str(exc))
         from modules.conversation.checkpointer import MemoryCheckpointer
         return MemoryCheckpointer()
@@ -124,7 +140,7 @@ def init_deps() -> Deps:
     if callable(setup):
         try:
             setup()
-        except Exception as exc:                   # pragma: no cover - 降级分支
+        except PG_ERRORS as exc:                   # pragma: no cover - 降级分支
             warning("deps_checkpointer_setup_failed", error=str(exc))
 
     info("deps_initialized",
@@ -165,7 +181,7 @@ def close_deps() -> None:
         if callable(fn):
             try:
                 fn()
-            except Exception as exc:               # pragma: no cover - 降级分支
+            except (OSError, RuntimeError, ValueError) as exc:               # pragma: no cover - 降级分支
                 warning("deps_close_failed", hook=name, error=str(exc))
             break
     info("deps_closed", session_backend=_container.session_backend)

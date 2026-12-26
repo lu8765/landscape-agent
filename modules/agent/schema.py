@@ -1,4 +1,5 @@
-"""业务域数据结构：状态图、工具、检测三方共用的契约。
+"""业务域数据结构：状态图、工具、检测三方共用的契约；
+槽位/话题目录只保留查询入口，业务数据统一从业务库端口读取。
 
 dataclass 而非 dict 的理由：
     字段一旦定了就不能靠猜，拼错 key 在测试阶段就炸，
@@ -7,65 +8,18 @@ dataclass 而非 dict 的理由：
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Mapping, MutableMapping, Optional
 
-from common.types import Finding, SpecHit, Violation
-
-#: 可机器判定的限值条文：clause_id(纯条号) -> (数值下限, 展示用限值文本, 违规规则号)
-#: 只登记「不应低于 / 应大于」类可数值比较的强条；「不宜 / 宜」类推荐性条文不进表，走 INFO。
-#: 条号比对前须过 norm_clause()（common.types），兼容带规范号的写法。
-#: 口径依据 GB 55014-2021《园林绿化工程项目规范》（2022-01-01 实施，强制性工程建设规范）。
-_RATE_LIMITS: Dict[str, tuple] = {
-    # 居住区绿地率：条文库 2.2.3 原文有「新建居住区绿地率不应低于30%」
-    "2.2.3": (30.0, "不应低于30%", "LR-001"),
-    # 综合公园绿化用地：同条原文「绿化用地面积应大于陆地面积65%」，仅公园类适用（见 LIMIT_SCOPE）
-    # 人均公园绿地 / 道路绿地率：GB 55014 正文未给数值（8.0.2 仅「符合现行有关标准」），
-    # 由规则表 LR-003/LR-004 按其他现行标准判定，不挂 GB 55014 限值。
-}
-
-#: 已废止依据来源：命中的条文只作参考（INFO），不出 PASS/FAIL 判定。
-#: GB 55014-2021 实施后，GB 50420-2007 等相关强制性条文同时废止。
-DEPRECATED_SOURCES: tuple = ("GB50420-2007", "GB 50420-2007")
-
-#: 限值条文的适用项目类型与量纲：clause_id -> (适用类型集合, 量纲)
-#: 用途：避免拿「综合公园绿化占比65%」卡居住区项目，或拿道路指标卡居住区。
-#: 量纲非 "%" 的（如 ㎡/人）不与绿地率混比，走 INFO 提示补充资料。
-LIMIT_SCOPE: Dict[str, tuple] = {
-    "2.2.3": ({"居住区", "住宅", "小区", "商业办公", "商业"}, "%"),
-    "2.1.4(+2.1.5)": ({"居住区", "住宅", "小区"}, "㎡/人"),
-    "2.2.3": ({"公园", "综合公园", "公园用地"}, "%"),
-    "8.0.2": ({"道路绿地", "道路"}, "%"),
-}
-
-
-def scope_ok(clause_id: str, project_type: str) -> bool:
-    """条文是否适用于该项目类型。未登记适用类型的条文一律放行。"""
-    scope = LIMIT_SCOPE.get(str(clause_id or "").strip())
-    if not scope or not scope[0]:
-        return True
-    pt = str(project_type or "").strip()
-    return any(t in pt or pt in t for t in scope[0])
-
-
-def limit_unit(clause_id: str) -> str:
-    """条文的量纲；未登记返回空串。"""
-    scope = LIMIT_SCOPE.get(str(clause_id or "").strip())
-    return scope[1] if scope else ""
-
-
-def is_deprecated(source: str) -> bool:
-    """判断条文来源是否为已废止标准。"""
-    s = str(source or "")
-    return any(d in s for d in DEPRECATED_SOURCES)
-
+from common.types import (Finding, RuleOutcomePort, SlotCatalog, SlotCatalogSet,
+                          SpecHit, ViolationPort)
 
 @dataclass
 class RetrievalPlan:
     """检索计划：一次合规检查要问库里的哪几个问题。"""
 
-    queries: List[str] = field(default_factory=list)
+    queries: list[str] = field(default_factory=list)
     top_k: int = 5
-    where: Dict[str, str] = field(default_factory=dict)
+    where: MutableMapping[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -73,21 +27,39 @@ class CheckResult:
     """检测中台结论。"""
 
     passed: bool = True
-    violations: List[Violation] = field(default_factory=list)
+    violations: list[ViolationPort] = field(default_factory=list)
     fatal_count: int = 0
     warn_count: int = 0
+    outcomes: list[RuleOutcomePort] = field(default_factory=list)
+    policy_version: str = ""
 
-    def rule_violations(self) -> List[Violation]:
+    def rule_violations(self) -> list[ViolationPort]:
         """输入侧规则问题（排除输出溯源类 OUT-*），用于打回说明。"""
         return [v for v in self.violations if not v.rule_id.startswith("OUT-")]
 
+    def output_violations(self) -> list[ViolationPort]:
+        """输出侧溯源体检问题（OUT-*），只用于重试反馈与留痕。"""
+        return [v for v in self.violations if v.rule_id.startswith("OUT-")]
+
     def explain(self) -> str:
-        if self.passed:
+        """给用户看的合规意见：只解释输入侧规则。
+
+        OUT-* 是对「初稿」的溯源体检结论，只进留痕、不回显——
+        它的 message 本身带着疑似伪造的条号，回显等于把假条号再说一遍。
+        """
+        rules = self.rule_violations()
+        if not rules:
             return "未发现硬性不合规项。"
-        lines: List[str] = []
-        for v in self.violations:
-            tag = "硬性不合规" if v.level == "FATAL" else "风险提示"
-            lines.append(f"[{tag}·{v.rule_id}] {v.message}（依据 {v.clause_id}）")
+        lines: list[str] = []
+        for v in rules:
+            if v.level == "FATAL":
+                tag = "硬性不合规"
+            elif v.level == "WARN":
+                tag = "风险提示"
+            else:
+                tag = "提示"
+            basis = f"（依据 {v.clause_id}）" if v.clause_id and v.clause_id != "-" else ""
+            lines.append(f"[{tag}·{v.rule_id}] {v.message}{basis}")
         return "\n".join(lines)
 
 
@@ -98,14 +70,26 @@ class AgentState:
     session_id: str = ""
     # 用户输入
     query: str = ""
+    # 当前话题（由路由层识别，检索改写按它选规范用词）
+    topic: str = ""
+    # 行业（决定用哪套槽位目录做检索改写）
+    industry: str = "landscape"
+    # 真正送进数据中台的检索词（改写后），留痕用
+    query_used: str = ""
+    # 第一次检索为空时的弱化重试词，留痕用
+    query_used_weak: str = ""
+    # 检索状态：hit / weak（两次都没查到可引用条文）
+    retrieval_status: str = ""
+    # 改写时做的假设（如未指定项目类型按默认口径核算），答复要如实说明
+    assumptions: list[str] = field(default_factory=list)
     # 已确认槽位
-    slots: Dict[str, str] = field(default_factory=dict)
+    slots: MutableMapping[str, str] = field(default_factory=dict)
     # 缺失槽位（触发反问）
-    missing: List[str] = field(default_factory=list)
+    missing: list[str] = field(default_factory=list)
     # 工具产物
-    computed: Dict[str, Any] = field(default_factory=dict)   # calculator 结果
-    hits: List[SpecHit] = field(default_factory=list)        # 检索命中
-    raw_hits: List[Dict[str, Any]] = field(default_factory=list)  # 检索原始 dict（LLM 事实源）
+    computed: MutableMapping[str, object] = field(default_factory=dict)   # calculator 结果
+    hits: list[SpecHit] = field(default_factory=list)        # 检索命中
+    raw_hits: list[Mapping[str, object]] = field(default_factory=list)  # 检索原始 dict（LLM 事实源）
     # 检测
     check: Optional[CheckResult] = None
     # 控制
@@ -114,11 +98,15 @@ class AgentState:
     clarify_round: int = 0
     # 输出
     answer: str = ""
-    step_trace: List[str] = field(default_factory=list)
+    step_trace: list[str] = field(default_factory=list)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> Mapping[str, object]:
         return {
             "session_id": self.session_id, "query": self.query,
+            "topic": self.topic, "query_used": self.query_used,
+            "query_used_weak": self.query_used_weak,
+            "retrieval_status": self.retrieval_status,
+            "assumptions": list(self.assumptions),
             "slots": dict(self.slots), "missing": list(self.missing),
             "computed": dict(self.computed),
             "hits": [h.__dict__ for h in self.hits],
@@ -144,24 +132,24 @@ class BusinessResult:
     type: str
     draft: Optional[str] = None
     ask: Optional[str] = None
-    sources: List[str] = field(default_factory=list)
-    citations: List[str] = field(default_factory=list)
-    slots: Dict[str, str] = field(default_factory=dict)
-    new_slots: Dict[str, str] = field(default_factory=dict)
-    #: 字符串口径的逐条依据。历史口径，既有测试按子串断言，保持 List[str] 不动。
-    findings: List[str] = field(default_factory=list)
+    sources: list[str] = field(default_factory=list)
+    citations: list[str] = field(default_factory=list)
+    slots: MutableMapping[str, str] = field(default_factory=dict)
+    new_slots: MutableMapping[str, str] = field(default_factory=dict)
+    #: 字符串口径的逐条依据。历史口径，既有测试按子串断言，保持 list[str] 不动。
+    findings: list[str] = field(default_factory=list)
     #: 结构化逐条依据（PASS/FAIL/WARN/INFO 全覆盖），合规场景也非空。
     #: 与 findings 同源：_build_findings 同时产出两者。
-    finding_details: List[Finding] = field(default_factory=list)
-    violations: List[Dict[str, Any]] = field(default_factory=list)
-    raw_hits: List[Dict[str, Any]] = field(default_factory=list)
-    trace: Dict[str, Any] = field(default_factory=dict)
+    finding_details: list[Finding] = field(default_factory=list)
+    violations: list[Mapping[str, object]] = field(default_factory=list)
+    raw_hits: list[Mapping[str, object]] = field(default_factory=list)
+    trace: MutableMapping[str, object] = field(default_factory=dict)
 
     @property
     def is_final(self) -> bool:
         return self.type in ("RESULT", "REJECTED")
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> Mapping[str, object]:
         return {
             "type": self.type, "draft": self.draft, "ask": self.ask,
             "sources": self.sources, "citations": self.citations,
@@ -172,3 +160,26 @@ class BusinessResult:
             "raw_hits": self.raw_hits,
             "trace": self.trace,
         }
+
+# ---------------------------------------------------------------- 数据目录入口（数据来自业务库端口）
+
+
+def _business():
+    from kernel.registry import get_business
+    business = get_business()
+    if business is None:
+        raise RuntimeError("业务库未装配")
+    return business
+
+
+def catalog_for(industry: str) -> SlotCatalog:
+    """按行业取槽位目录（唯一数据源：注册表当前装配的业务库）。"""
+    return _business().catalog_for(industry)
+
+
+def catalogs() -> SlotCatalogSet:
+    return _business().catalogs()
+
+
+__all__ = ["RetrievalPlan", "CheckResult", "AgentState", "BusinessResult",
+           "catalog_for", "catalogs"]

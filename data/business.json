@@ -1,0 +1,832 @@
+{
+  "schema": 1,
+  "updated_at": "2026-12-24",
+  "project_type_alias": {
+    "住宅": "居住区",
+    "小区": "居住区",
+    "居住区": "居住区",
+    "商业": "商业办公",
+    "商业办公": "商业办公",
+    "公园": "公园",
+    "综合公园": "公园",
+    "公园用地": "公园",
+    "道路": "道路绿地",
+    "道路绿地": "道路绿地",
+    "广场": "广场"
+  },
+  "deprecated_sources": [
+    "GB50420-2007",
+    "GB 50420-2007"
+  ],
+  "limits": [
+    {
+      "key": "2.2.3",
+      "clause_id": "2.2.3",
+      "threshold": 30.0,
+      "display": "不应低于30%",
+      "rule_id": "LR-001",
+      "scope": [
+        "居住区",
+        "住宅",
+        "小区",
+        "商业办公",
+        "商业"
+      ],
+      "op": ">=",
+      "unit": "%",
+      "metric": "green_rate"
+    },
+    {
+      "key": "6.0.3",
+      "clause_id": "6.0.3",
+      "threshold": 1.0,
+      "display": "不应小于1㎡/人",
+      "rule_id": "LR-003",
+      "scope": [
+        "居住区",
+        "住宅",
+        "小区"
+      ],
+      "op": ">=",
+      "unit": "%",
+      "metric": "park_area_per_capita"
+    },
+    {
+      "key": "2.2.3#park",
+      "clause_id": "2.2.3",
+      "threshold": 65.0,
+      "display": "应大于陆地面积65%",
+      "rule_id": "LR-004",
+      "scope": [
+        "公园",
+        "综合公园",
+        "公园用地"
+      ],
+      "op": ">",
+      "unit": "%",
+      "metric": "planting_ratio"
+    },
+    {
+      "key": "7.0.2",
+      "clause_id": "7.0.2",
+      "threshold": 20.0,
+      "display": "不应低于20%",
+      "rule_id": "RD-001",
+      "scope": [
+        "道路绿地",
+        "道路"
+      ],
+      "op": ">=",
+      "unit": "%",
+      "metric": "road_green_rate"
+    }
+  ],
+  "slot_questions": {
+    "project_type": "这个项目属于哪一类（居住区／公园／道路绿地／商业办公）？不同类别适用的绿地率下限不一样。",
+    "city": "项目在哪个城市？地方标准可能比国标更严。",
+    "green_area": "绿地面积是多少平方米？",
+    "total_area": "用地总面积是多少平方米？有它和绿地面积就能核算绿地率。",
+    "green_rate": "设计绿地率是多少（%）？"
+  },
+  "catalog": {
+    "industry": "landscape",
+    "slots": [
+      {
+        "name": "project_type",
+        "label": "项目类型",
+        "kind": "text",
+        "unit": "",
+        "question": "这个项目属于哪一类（居住区／公园／道路绿地／商业办公）？不同类别适用的绿地率下限不一样。",
+        "patterns": [
+          {
+            "pattern": "道路绿地|居住区|住宅|小区|公园绿地|公园用地|公园|道路|商业办公|商业|广场",
+            "priority": 1
+          }
+        ],
+        "topics": [],
+        "required": true
+      },
+      {
+        "name": "is_rebuild",
+        "label": "是否改建",
+        "kind": "boolean",
+        "unit": "",
+        "question": "这个项目是旧区改建／更新改造吗？",
+        "patterns": [],
+        "topics": [],
+        "required": false
+      },
+      {
+        "name": "city",
+        "label": "所在城市",
+        "kind": "text",
+        "unit": "",
+        "question": "项目在哪个城市？地方标准可能比国标更严。",
+        "patterns": [],
+        "topics": [],
+        "required": false
+      },
+      {
+        "name": "park_area_per_capita",
+        "label": "人均公园绿地面积",
+        "kind": "number",
+        "unit": "㎡/人",
+        "question": "人均公园绿地面积是多少平方米每人？",
+        "patterns": [
+          {
+            "pattern": "(?:人均公园绿地面积|人均公园绿地)\\s*(?:[:：=＝是为]|改成|改为|调整为|调到|换成|调为|设为)??\\s*(?P<value>\\d+(?:\\.\\d+)?)\\s*(?:㎡|平方米|平米)?",
+            "priority": 8
+          }
+        ],
+        "topics": [
+          "人均公园绿地"
+        ],
+        "required": false
+      },
+      {
+        "name": "park_area",
+        "label": "公园陆地面积",
+        "kind": "number",
+        "unit": "㎡",
+        "question": "公园陆地面积是多少平方米？",
+        "patterns": [
+          {
+            "pattern": "(?:公园绿地面积|公园面积|陆地面积)\\s*(?:[:：=＝是为]|改成|改为|调整为|调到|换成|调为|设为)??\\s*(?P<value>\\d+(?:\\.\\d+)?)\\s*(?:㎡|平方米|平米|平方|m2|M2|平|亩|公顷)?",
+            "priority": 8
+          }
+        ],
+        "topics": [
+          "公园绿化占比"
+        ],
+        "required": false
+      },
+      {
+        "name": "planting_area",
+        "label": "绿化用地面积",
+        "kind": "number",
+        "unit": "㎡",
+        "question": "绿化用地面积是多少平方米？",
+        "patterns": [
+          {
+            "pattern": "(?:绿化用地面积|种植面积)\\s*(?:[:：=＝是为]|改成|改为|调整为|调到|换成|调为|设为)??\\s*(?P<value>\\d+(?:\\.\\d+)?)\\s*(?:㎡|平方米|平米|平方|m2|M2|平|亩|公顷)?",
+            "priority": 9
+          }
+        ],
+        "topics": [
+          "公园绿化占比"
+        ],
+        "required": false
+      },
+      {
+        "name": "building_area",
+        "label": "建筑占地面积",
+        "kind": "number",
+        "unit": "㎡",
+        "question": "建筑占地面积是多少平方米？",
+        "patterns": [
+          {
+            "pattern": "(?:建筑(?:占地)?面积)\\s*(?:[:：=＝是为]|改成|改为|调整为|调到|换成|调为|设为)??\\s*(?P<value>\\d+(?:\\.\\d+)?)\\s*(?:㎡|平方米|平米|平方|m2|M2|平|亩|公顷)?",
+            "priority": 9
+          }
+        ],
+        "topics": [
+          "公园绿化占比"
+        ],
+        "required": false
+      },
+      {
+        "name": "green_area",
+        "label": "绿地面积",
+        "kind": "number",
+        "unit": "㎡",
+        "question": "绿地面积是多少平方米？",
+        "patterns": [
+          {
+            "pattern": "(?:绿地总面积|绿化总面积|绿地面积|绿化面积)\\s*(?:[:：=＝是为]|改成|改为|调整为|调到|换成|调为|设为)??\\s*(?P<value>\\d+(?:\\.\\d+)?)\\s*(?:㎡|平方米|平米|平方|m2|M2|平|亩|公顷)?",
+            "priority": 10
+          },
+          {
+            "pattern": "地\\s*(?P<value>\\d+(?:\\.\\d+)?)\\s*(?:㎡|平方米|平米|平方|m2|M2|平|亩|公顷)",
+            "priority": 40
+          },
+          {
+            "pattern": "(?P<value>\\d+(?:\\.\\d+)?)\\s*(?:㎡|平方米|平米|平方|m2|M2|平|亩|公顷)\\s*(?:的)?\\s*(?:绿地|绿化)",
+            "priority": 60
+          }
+        ],
+        "topics": [
+          "绿地率"
+        ],
+        "required": false
+      },
+      {
+        "name": "total_area",
+        "label": "用地总面积",
+        "kind": "number",
+        "unit": "㎡",
+        "question": "用地总面积是多少平方米？有它和绿地面积就能核算绿地率。",
+        "patterns": [
+          {
+            "pattern": "(?:用地总面积|总用地面积|总占地面积|占地面积|总用地|用地面积|总面积)\\s*(?:[:：=＝是为]|改成|改为|调整为|调到|换成|调为|设为)??\\s*(?P<value>\\d+(?:\\.\\d+)?)(?!\\s*(?:%|％))\\s*(?:㎡|平方米|平米|平方|m2|M2|平|亩|公顷)?",
+            "priority": 20
+          },
+          {
+            "pattern": "(?:用地|占地)\\s*(?:的)?\\s*(?:总)?\\s*面积\\s*(?:[:：=＝是为]|改成|改为|调整为|调到|换成|调为|设为)??\\s*(?P<value>\\d+(?:\\.\\d+)?)(?!\\s*(?:%|％))\\s*(?:㎡|平方米|平米|平方|m2|M2|平|亩|公顷)?",
+            "priority": 30
+          },
+          {
+            "pattern": "(?:总用地|总占地|用地)\\s*(?P<value>\\d+(?:\\.\\d+)?)\\s*(?:㎡|平方米|平米|平方|m2|M2|平|亩|公顷)?",
+            "priority": 50
+          },
+          {
+            "pattern": "(?P<value>\\d+(?:\\.\\d+)?)\\s*(?:㎡|平方米|平米|平方|m2|M2|平|亩|公顷)\\s*(?:的)?\\s*(?:用地|占地)",
+            "priority": 70
+          }
+        ],
+        "topics": [
+          "绿地率"
+        ],
+        "required": false
+      },
+      {
+        "name": "road_green_rate",
+        "label": "道路绿地率",
+        "kind": "percent",
+        "unit": "%",
+        "question": "道路绿地率是多少（%）？",
+        "patterns": [
+          {
+            "pattern": "(?:道路绿地率|道路绿化率)(?:\\s*(?:[:：=＝是为]|改成|改为|调整为|调到)?\\s*(?:不应低于|不得低于|不宜低于|不能低于|不低于|不少于|不小于|应达到|小于|大于|低于|高于|≥|<=?|>=?)?\\s*)?(?P<value>\\d+(?:\\.\\d+)?)\\s*(?:%|％)",
+            "priority": 5
+          }
+        ],
+        "topics": [
+          "道路绿化"
+        ],
+        "required": false
+      },
+      {
+        "name": "planting_ratio",
+        "label": "绿化用地占比",
+        "kind": "percent",
+        "unit": "%",
+        "question": "绿化用地占公园陆地面积的比例是多少（%）？",
+        "patterns": [
+          {
+            "pattern": "(?:绿化用地(?:面积)?(?:占比|比例)|绿化占比)\\s*(?:[:：=＝是为]|改成|改为|调整为|调到|换成|调为|设为)??\\s*(?P<value>\\d+(?:\\.\\d+)?)\\s*(?:%|％)?",
+            "priority": 6
+          }
+        ],
+        "topics": [
+          "公园绿化占比"
+        ],
+        "required": false
+      },
+      {
+        "name": "building_ratio",
+        "label": "建筑占地占比",
+        "kind": "percent",
+        "unit": "%",
+        "question": "建筑占地比例是多少（%）？",
+        "patterns": [
+          {
+            "pattern": "(?:建筑(?:占地)?(?:面积)?(?:比例|占比|比|密度))\\s*(?:[:：=＝是为]|改成|改为|调整为|调到|换成|调为|设为)??\\s*(?P<value>\\d+(?:\\.\\d+)?)\\s*(?:%|％)?",
+            "priority": 6
+          }
+        ],
+        "topics": [
+          "公园绿化占比"
+        ],
+        "required": false
+      },
+      {
+        "name": "green_rate",
+        "label": "绿地率",
+        "kind": "percent",
+        "unit": "%",
+        "question": "设计绿地率是多少（%）？",
+        "patterns": [
+          {
+            "pattern": "(?:绿地率|绿化率)(?:\\s*(?:[:：=＝是为]|改成|改为|调整为|调到)?\\s*(?:不应低于|不得低于|不宜低于|不能低于|不低于|不少于|不小于|应达到|小于|大于|低于|高于|≥|<=?|>=?)?\\s*)?(?P<value>\\d+(?:\\.\\d+)?)\\s*(?:%|％)",
+            "priority": 80
+          }
+        ],
+        "topics": [
+          "绿地率"
+        ],
+        "required": false
+      },
+      {
+        "name": "evergreen_ratio",
+        "label": "常绿乔木占比",
+        "kind": "percent",
+        "unit": "%",
+        "question": "常绿乔木占乔木总量多少（%）？",
+        "patterns": [
+          {
+            "pattern": "(?:常绿(?:乔木)?(?:比例|占比|率))\\s*(?:[:：=＝是为]|改成|改为|调整为|调到|换成|调为|设为)??\\s*(?P<value>\\d+(?:\\.\\d+)?)\\s*(?:%|％)?",
+            "priority": 90
+          }
+        ],
+        "topics": [
+          "种植结构"
+        ],
+        "required": false
+      },
+      {
+        "name": "tree_shrub_ratio",
+        "label": "乔灌木占比",
+        "kind": "percent",
+        "unit": "%",
+        "question": "乔灌木占种植面积多少（%）？",
+        "patterns": [
+          {
+            "pattern": "(?:乔灌木(?:占比|比例|率))\\s*(?:[:：=＝是为]|改成|改为|调整为|调到|换成|调为|设为)??\\s*(?P<value>\\d+(?:\\.\\d+)?)\\s*(?:%|％)?",
+            "priority": 90
+          }
+        ],
+        "topics": [
+          "种植结构"
+        ],
+        "required": false
+      },
+      {
+        "name": "soil_depth",
+        "label": "覆土厚度",
+        "kind": "number",
+        "unit": "m",
+        "question": "地下车库顶板上的种植覆土厚度是多少米？",
+        "patterns": [
+          {
+            "pattern": "(?:覆土(?:深度|厚度)?|种植土(?:厚度|深度)?)\\s*(?:[:：=＝是为]|改成|改为|调整为|调到|换成|调为|设为)??\\s*(?P<value>\\d+(?:\\.\\d+)?)\\s*(?:m|米)?",
+            "priority": 90
+          }
+        ],
+        "topics": [
+          "覆土",
+          "种植结构"
+        ],
+        "required": false
+      },
+      {
+        "name": "accessible_width",
+        "label": "无障碍通道净宽",
+        "kind": "number",
+        "unit": "m",
+        "question": "无障碍通道净宽是多少米？",
+        "patterns": [
+          {
+            "pattern": "(?:无障碍(?:通道|坡道)?(?:净宽|宽度)|通道净宽)\\s*(?:[:：=＝是为]|改成|改为|调整为|调到|换成|调为|设为)??\\s*(?P<value>\\d+(?:\\.\\d+)?)\\s*(?:m|米)?",
+            "priority": 90
+          }
+        ],
+        "topics": [
+          "无障碍"
+        ],
+        "required": false
+      },
+      {
+        "name": "ramp_slope",
+        "label": "无障碍坡道坡度",
+        "kind": "percent",
+        "unit": "%",
+        "question": "无障碍坡道的纵坡是多少？可以用 1:10 或百分比表示。",
+        "patterns": [
+          {
+            "pattern": "(?:坡道|纵坡|坡比)(?:坡度)?\\s*(?:[:：=＝是为]|改成|改为|调整为|调到|换成|调为|设为)??\\s*(?P<value>1\\s*[:：]\\s*\\d+(?:\\.\\d+)?)",
+            "priority": 11
+          },
+          {
+            "pattern": "(?:坡道|纵坡)(?:坡度)?\\s*(?:[:：=＝是为]|改成|改为|调整为|调到|换成|调为|设为)??\\s*(?P<value>\\d+(?:\\.\\d+)?)\\s*(?:%|％)",
+            "priority": 12
+          }
+        ],
+        "topics": [
+          "无障碍"
+        ],
+        "required": false
+      },
+      {
+        "name": "rail_height",
+        "label": "防护栏杆高度",
+        "kind": "number",
+        "unit": "m",
+        "question": "临水临空处的防护栏杆高度是多少米？",
+        "patterns": [
+          {
+            "pattern": "(?:栏杆|护栏)(?:高度)?\\s*(?:[:：=＝是为]|改成|改为|调整为|调到|换成|调为|设为)??\\s*(?P<value>\\d+(?:\\.\\d+)?)\\s*(?:m|米)?",
+            "priority": 90
+          }
+        ],
+        "topics": [
+          "无障碍"
+        ],
+        "required": false
+      },
+      {
+        "name": "road_width",
+        "label": "道路红线宽度",
+        "kind": "number",
+        "unit": "m",
+        "question": "道路红线宽度是多少米？",
+        "patterns": [
+          {
+            "pattern": "(?:道路(?:红线)?(?:宽度)?|红线宽度)\\s*(?:[:：=＝是为]|改成|改为|调整为|调到|换成|调为|设为)??\\s*(?P<value>\\d+(?:\\.\\d+)?)\\s*(?:m|米)?",
+            "priority": 90
+          }
+        ],
+        "topics": [
+          "道路绿化"
+        ],
+        "required": false
+      },
+      {
+        "name": "drain_slope",
+        "label": "绿地排水坡度",
+        "kind": "percent",
+        "unit": "%",
+        "question": "绿地排水坡度是多少（%）？",
+        "patterns": [
+          {
+            "pattern": "(?:排水坡度|地面坡度|绿地坡度)\\s*(?:[:：=＝是为]|改成|改为|调整为|调到|换成|调为|设为)??\\s*(?P<value>\\d+(?:\\.\\d+)?)\\s*(?:%|％)?",
+            "priority": 7
+          },
+          {
+            "pattern": "坡度\\s*(?:[:：=＝是为]|改成|改为|调整为|调到|换成|调为|设为)??\\s*(?P<value>\\d+(?:\\.\\d+)?)(?!\\s*[:：])\\s*(?:%|％)?",
+            "priority": 20
+          }
+        ],
+        "topics": [
+          "海绵设施"
+        ],
+        "required": false
+      },
+      {
+        "name": "bench_count",
+        "label": "休息座椅数量",
+        "kind": "number",
+        "unit": "组/h㎡",
+        "question": "公园休息座椅按每公顷多少组配置？",
+        "patterns": [
+          {
+            "pattern": "(?:座椅|休息座椅)(?:数量|配置)?\\s*(?:[:：=＝是为]|改成|改为|调整为|调到|换成|调为|设为)??\\s*(?P<value>\\d+(?:\\.\\d+)?)\\s*(?:组|个)?",
+            "priority": 90
+          }
+        ],
+        "topics": [
+          "公园绿化占比"
+        ],
+        "required": false
+      },
+      {
+        "name": "climate_zone",
+        "label": "建筑气候区",
+        "kind": "text",
+        "unit": "",
+        "question": "项目位于哪个建筑气候区（I、II、III、IV、V、VI、VII）？",
+        "patterns": [],
+        "topics": [],
+        "required": false,
+        "note": "可选：用于按 GB50180 表4.0.2 查居住区绿地率下限。"
+      },
+      {
+        "name": "building_class",
+        "label": "建筑类别",
+        "kind": "text",
+        "unit": "",
+        "question": "住宅是低层、多层还是高层？",
+        "patterns": [],
+        "topics": [],
+        "required": false,
+        "note": "可选：用于按 GB50180 表4.0.2 查居住区绿地率下限。"
+      },
+      {
+        "name": "life_circle",
+        "label": "生活圈层级",
+        "kind": "text",
+        "unit": "",
+        "question": "配套公共绿地按十五分钟、十分钟还是五分钟生活圈配置？",
+        "patterns": [],
+        "topics": [],
+        "required": false,
+        "note": "可选：用于按 GB50180 第4.0.4条查人均公共绿地。"
+      },
+      {
+        "name": "road_condition",
+        "label": "道路条件",
+        "kind": "text",
+        "unit": "",
+        "question": "道路是山地城市/旧城更新等特殊条件吗？",
+        "patterns": [],
+        "topics": [],
+        "required": false,
+        "note": "可选：用于判断 CJJ/T75 表3.0.2 是否可按最小值控制。"
+      },
+      {
+        "name": "drop_height",
+        "label": "临空高度",
+        "kind": "number",
+        "unit": "m",
+        "question": "场地临空面的高度是多少米？",
+        "patterns": [],
+        "topics": [],
+        "required": false,
+        "note": "可选：用于判断护栏是否需提高到 1.10m。"
+      },
+      {
+        "name": "seat_ratio",
+        "label": "座椅容纳量占比",
+        "kind": "number",
+        "unit": "%",
+        "question": "休息座椅容纳量占游人容量的比例是多少？",
+        "patterns": [],
+        "topics": [],
+        "required": false,
+        "note": "可选：用于按 GB51192 第3.5.4条校核。"
+      }
+    ],
+    "topics": [
+      {
+        "name": "绿地率",
+        "keywords": [
+          "绿地率",
+          "绿地面积",
+          "用地面积",
+          "绿化率"
+        ],
+        "slots": [
+          "green_area",
+          "total_area",
+          "green_rate"
+        ],
+        "search_terms": [
+          "绿地率",
+          "不应低于",
+          "新建"
+        ]
+      },
+      {
+        "name": "公园绿化占比",
+        "keywords": [
+          "公园绿化占比",
+          "绿化用地",
+          "综合公园",
+          "公园用地",
+          "陆地面积"
+        ],
+        "slots": [
+          "park_area",
+          "planting_area",
+          "building_area",
+          "planting_ratio",
+          "building_ratio",
+          "bench_count"
+        ],
+        "search_terms": [
+          "绿化用地面积",
+          "陆地面积",
+          "公园"
+        ]
+      },
+      {
+        "name": "人均公园绿地",
+        "keywords": [
+          "人均",
+          "公园绿地面积"
+        ],
+        "slots": [
+          "park_area_per_capita"
+        ],
+        "search_terms": [
+          "人均公园绿地面积",
+          "公园绿地"
+        ]
+      },
+      {
+        "name": "种植结构",
+        "keywords": [
+          "乔灌木",
+          "种植结构",
+          "草坪",
+          "常绿"
+        ],
+        "slots": [
+          "evergreen_ratio",
+          "tree_shrub_ratio",
+          "soil_depth"
+        ],
+        "search_terms": [
+          "乔灌木",
+          "种植面积",
+          "比例"
+        ]
+      },
+      {
+        "name": "植物选择",
+        "keywords": [
+          "乡土植物",
+          "入侵物种",
+          "适地适树"
+        ],
+        "slots": [],
+        "search_terms": [
+          "乡土植物",
+          "入侵物种",
+          "适地适树"
+        ]
+      },
+      {
+        "name": "覆土",
+        "keywords": [
+          "覆土",
+          "荷载",
+          "顶板"
+        ],
+        "slots": [
+          "soil_depth"
+        ],
+        "search_terms": [
+          "覆土厚度",
+          "顶板",
+          "乔木",
+          "种植土壤"
+        ]
+      },
+      {
+        "name": "无障碍",
+        "keywords": [
+          "坡道",
+          "无障碍",
+          "栏杆",
+          "扶手"
+        ],
+        "slots": [
+          "accessible_width",
+          "ramp_slope",
+          "rail_height"
+        ],
+        "search_terms": [
+          "无障碍",
+          "坡道",
+          "坡度",
+          "通行净宽"
+        ]
+      },
+      {
+        "name": "海绵设施",
+        "keywords": [
+          "海绵",
+          "下凹绿地",
+          "雨水花园",
+          "蓄水",
+          "溢流"
+        ],
+        "slots": [
+          "drain_slope"
+        ],
+        "search_terms": [
+          "下凹绿地",
+          "蓄水",
+          "溢流"
+        ]
+      },
+      {
+        "name": "绿地排水",
+        "keywords": [
+          "排水坡度",
+          "雨水口",
+          "有组织排放"
+        ],
+        "slots": [
+          "drain_slope"
+        ],
+        "search_terms": [
+          "排水坡度",
+          "雨水口",
+          "有组织排放"
+        ]
+      },
+      {
+        "name": "道路绿化",
+        "keywords": [
+          "道路绿地率",
+          "道路绿化",
+          "主干道",
+          "信号灯",
+          "红线宽度"
+        ],
+        "slots": [
+          "road_green_rate",
+          "road_width"
+        ],
+        "search_terms": [
+          "道路绿地率",
+          "行道树",
+          "种植",
+          "净空"
+        ]
+      },
+      {
+        "name": "树木与管线",
+        "keywords": [
+          "管线",
+          "树木中心",
+          "水平距离"
+        ],
+        "slots": [],
+        "search_terms": [
+          "地下管线",
+          "树木中心",
+          "水平距离"
+        ]
+      },
+      {
+        "name": "养护",
+        "keywords": [
+          "成活率",
+          "养护",
+          "竣工验收"
+        ],
+        "slots": [],
+        "search_terms": [
+          "成活率",
+          "养护管理",
+          "竣工验收"
+        ]
+      }
+    ],
+    "universal": [
+      "project_type",
+      "city",
+      "is_rebuild"
+    ],
+    "derived": [
+      [
+        "green_rate",
+        [
+          "green_area",
+          "total_area"
+        ]
+      ],
+      [
+        "planting_ratio",
+        [
+          "planting_area",
+          "park_area"
+        ]
+      ],
+      [
+        "building_ratio",
+        [
+          "building_area",
+          "park_area"
+        ]
+      ]
+    ],
+    "project_types": [
+      "道路绿地",
+      "居住区",
+      "住宅",
+      "小区",
+      "公园绿地",
+      "公园用地",
+      "公园",
+      "道路",
+      "商业办公",
+      "商业",
+      "广场"
+    ],
+    "business_terms": [
+      "绿地率",
+      "绿化率",
+      "面积",
+      "覆土",
+      "无障碍",
+      "坡度",
+      "栏杆",
+      "种植",
+      "乔灌",
+      "海绵",
+      "下凹",
+      "居住区",
+      "公园用地"
+    ],
+    "rebuild_terms": [
+      "旧区改建",
+      "改造",
+      "更新",
+      "改建"
+    ],
+    "ab_pattern": "(?:绿地率|绿化率)\\s*[:：=＝是为]?\\s*(\\d+(?:\\.\\d+)?)\\s*(?:㎡|平方米|平米|平方|m2|M2|平|亩|公顷)?\\s*[/／]\\s*(\\d+(?:\\.\\d+)?)\\s*(?:㎡|平方米|平米|平方|m2|M2|平|亩|公顷)?",
+    "ab_slots": [
+      "green_area",
+      "total_area"
+    ],
+    "default_terms": [
+      "园林绿化工程",
+      "规范"
+    ],
+    "retrieval_tool": "spec_search",
+    "assumption_without_type": "未指定项目类型，按默认口径核算"
+  }
+}

@@ -11,12 +11,11 @@ from .base import BaseTool, ToolResult
 from .calculator import CalculatorTool, TOOL as CALC, calc
 from .registry import TOOL_RISK, TOOLS, ToolRegistry, gate
 from .spec_search import (SpecSearchTool, TOOL as SPEC_SEARCH, cite, format_hits,
-                          get_store, search, set_store)
+                          search)
 
 __all__ = [
     "BaseTool", "ToolResult", "ToolRegistry",
     "TOOLS", "TOOL_RISK", "gate",
     "SpecSearchTool", "SPEC_SEARCH", "search", "format_hits", "cite",
-    "get_store", "set_store",
     "CalculatorTool", "CALC", "calc",
 ]

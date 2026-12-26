@@ -1,49 +1,51 @@
 """执行核总线（Bus）：架构图两条闭环的唯一串联点。
 
-架构图画了两条闭环：
-    闭环 A  执行核 ⇄ 检测中台   （层间控制：输入校验 → 输出溯源 → 不过则重试）
-    闭环 B  执行核 ⇄ 数据中台   （检索取证 → 计算 → 再检索）
-原先这两条线是散在 service/graph 里的函数调用，中台换实现就要改流程代码。
+闭环 A 执行核 ⇄ 检测中台：输入校验 → 输出溯源 → 不过则重试
+闭环 B 执行核 ⇄ 数据中台：检索取证 → 计算 → 再检索
 
-总线只做「转发 + 留痕」，不含业务规则：
-    retrieve()      走数据中台（经调用池：超时/熔断/降级）
-    inspect()       走检测中台输入侧
-    validate()      走检测中台输出侧
-    slots_*         会话库（槽位累积唯一入口）
-每次跨层都发钩子事件，所以「全程监测」自动获得，无需各处手写日志。
+总线只做转发与留痕，不含业务规则；钩子总线由检测中台实例提供（不再使用全局 hooks）。
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence
 import asyncio
+from collections.abc import Mapping, Sequence
+from typing import MutableMapping, Optional
 
 from common.logger import warning
-from common.types import SpecHit, Violation
+from common.types import SpecHit
+from infra.inspector.contracts import CheckResult, Violation
+from infra.inspector.hooks import HookBus, HookCtx, Stage
+from infra.ports.inspector_port import InspectorPort
 from kernel import pool
-from kernel.hooks import HookCtx, Stage, emit, guard_sync
-from kernel.registry import get_data, get_inspector, get_session
+from kernel.registry import get_center, get_data, get_inspector, get_session
 
 # ---------------------------------------------------------------- 闭环 B：数据中台
 
 
 async def retrieve(query: str, top_k: int = 5,
                    source: Optional[str] = None, *,
-                   session_id: str = "default", trace_id: str = "") -> List[Dict[str, Any]]:
+                   tool: str = "spec_search",
+                   session_id: str = "default",
+                   trace_id: str = "") -> list[Mapping[str, object]]:
     """执行核 → 数据中台：条文检索取证。失败一律降级为空列表，不阻断。"""
     data = _resolve_data()
     if data is None:
         return []
 
-    async def _call() -> List[Dict[str, Any]]:
-        return await data.search(query, top_k=top_k, source=source)
+    async def _call() -> list[Mapping[str, object]]:
+        result = data.search(query, top_k=top_k, source=source)
+        if asyncio.iscoroutine(result) or hasattr(result, "__await__"):
+            return await result
+        return list(result or [])
 
     out = await pool.invoke(
-        "spec_search", _call,
+        tool, _call,
         stage=Stage.PRE_DATA, session_id=session_id, trace_id=trace_id,
-        payload={"query": query, "top_k": top_k, "source": source},
+        payload={"query": query, "top_k": top_k, "source": source,
+                 "tool": tool, "data_stage": data_stage()},
         fallback=[],
     )
-    return [h for h in (out or []) if isinstance(h, dict)]
+    return [h for h in (out or []) if isinstance(h, Mapping)]
 
 
 def ensure_data() -> None:
@@ -52,113 +54,206 @@ def ensure_data() -> None:
     if data is None:
         return
     try:
-        data.ensure_ready()
-    except Exception as exc:
+        result = data.ensure_ready()
+        if asyncio.iscoroutine(result) or hasattr(result, "__await__"):
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                asyncio.run(result)
+            else:
+                loop.create_task(result)
+    except (OSError, RuntimeError, ValueError, TypeError) as exc:
         warning("data_ensure_failed", error=str(exc))
 
 
 def data_backend() -> str:
     """当前数据中台后端名（字符串，便于断言与观测）。"""
-    d = _resolve_data()
-    b = d.backend() if hasattr(d, "backend") else type(d).__name__
-    return b() if callable(b) else str(b)
+    resolved = _resolve_data()
+    attr = getattr(resolved, "backend", type(resolved).__name__)
+    return str(attr() if callable(attr) else attr)
 
-def _fire(stage: Stage, ctx: HookCtx) -> None:
-    """同步上下文里发事件：有事件循环就投递，没有就静默跳过。"""
+
+def capability_report() -> object:
+    """取数据中台能力报告；没有配置中心时返回 None。"""
+    center = get_center()
+    if center is None:
+        return None
+    return center.capability_report()
+
+
+def data_stage() -> str:
+    """当前数据中台总体阶段，写入 PRE_DATA / POST_DATA 轨迹。"""
     try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    loop.create_task(emit(stage, ctx))
+        report = capability_report()
+        if report is None:
+            return "unknown"
+        return str(getattr(report, "overall_stage", "unknown"))
+    except (AttributeError, RuntimeError, OSError, ValueError, TypeError, KeyError):
+        return "unknown"
 
 
-def to_hits(rows: Sequence[Dict[str, Any]]) -> List[SpecHit]:
+def to_hits(rows: Sequence[Mapping[str, object]]) -> list[SpecHit]:
     """dict → SpecHit。规则校验与引用格式需要对象，检索返回 dict，这里统一。"""
-    out: List[SpecHit] = []
-    for r in rows or []:
-        if not isinstance(r, dict):
+    out: list[SpecHit] = []
+    for row in rows or []:
+        if not isinstance(row, Mapping):
             continue
         try:
-            out.append(SpecHit(**{k: r.get(k, "") for k in (
+            out.append(SpecHit(**{k: row.get(k, "") for k in (
                 "clause_id", "title", "content", "source", "score", "page", "kind")
-                if k in r}))
-        except Exception as exc:
+                if k in row}))
+        except (TypeError, ValueError) as exc:
             warning("hit_build_failed", error=str(exc))
     return out
 
 
+# ---------------------------------------------------------------- 钩子辅助（由检测中台实例提供）
+
+
+def _hooks_of(inspector: Optional[InspectorPort] | object) -> HookBus | None:
+    if inspector is None:
+        return None
+    hooks = getattr(inspector, "hooks", None)
+    return hooks if isinstance(hooks, HookBus) else None
+
+
+def _current_inspector(inspector: Optional[InspectorPort] | object) -> object | None:
+    if inspector is not None:
+        return inspector
+    return get_inspector()
+
+
+async def emit_hook(stage: Stage, ctx: HookCtx,
+                    inspector: Optional[InspectorPort] | object = None) -> None:
+    """异步发挂点事件；没有检测中台/钩子总线时静默跳过。"""
+    hooks = _hooks_of(_current_inspector(inspector))
+    if hooks is not None:
+        await hooks.emit(stage, ctx)
+
+
 # ---------------------------------------------------------------- 闭环 A：检测中台
 
+_DETECTION_ERRORS = (AttributeError, KeyError, TypeError, ValueError,
+                     ZeroDivisionError, OSError, RuntimeError)
+_CHECK_UNAVAILABLE = "检测中台暂不可用，无法完成输入合规校验；业务判定已停止，请稍后重试。"
+_OUTPUT_UNAVAILABLE = "检测中台暂不可用，无法完成输出溯源体检；已停止输出，请稍后重试。"
 
-def _guard_sync(stage, ctx):
-    """同步上下文也能执行「可否决」钩子（钩子制裁对检测入口同样生效）。"""
-    from kernel.hooks import guard_sync as _g
-    _g(stage, ctx)
+
+def _check_failure(message: str) -> CheckResult:
+    """检测中台故障时的统一失败结果：业务路线 fail-closed，不放行。"""
+    violation = Violation(rule_id="SYS-CHECK", clause_id="-", level="FATAL",
+                          message=message)
+    return CheckResult(passed=False, violations=(violation,))
 
 
-def inspect(facts: Dict[str, Any], *,
-            session_id: str = "default", trace_id: str = "") -> tuple:
-    """执行核 → 检测中台（输入侧）。返回 (passed, violations)。"""
-    guard_sync(Stage.PRE_CHECK, HookCtx(payload={"facts": facts}))
-    ins = get_inspector()
-    if ins is None:
-        return True, []
-    import asyncio as _a
+def _output_failure(message: str) -> list[Violation]:
+    return [Violation(rule_id="SYS-OUTPUT", clause_id="-", level="FATAL",
+                      message=message)]
+
+
+def check(facts: Mapping[str, object], *,
+          session_id: str = "default", trace_id: str = "",
+          inspector: Optional[InspectorPort] | object = None) -> CheckResult:
+    """执行核 → 检测中台（输入侧），返回完整 CheckResult。
+
+    显式传入 inspector 时优先使用（执行核依赖注入生效）；PRE_CHECK 钩子可否决。
+    检测中台未装配或执行异常时返回失败结果，不把“没检成”当成“通过”。
+    """
+    try:
+        ins = _current_inspector(inspector)
+    except _DETECTION_ERRORS as exc:
+        warning("inspect_unavailable", error=str(exc))
+        return _check_failure(_CHECK_UNAVAILABLE)
+    hooks = _hooks_of(ins)
     ctx = HookCtx(session_id=session_id, trace_id=trace_id,
-                  payload={"facts": facts})
-    try:
-        _guard_sync(Stage.PRE_CHECK, ctx)
-        passed, vs = ins.inspect(facts)
-    except Exception as exc:
-        warning("inspect_failed", error=str(exc))
-        return True, []
-    _fire(Stage.POST_CHECK, ctx)
-    return bool(passed), list(vs or [])
-
-
-def validate(answer: str, hits: Optional[List[Any]] = None, *,
-             session_id: str = "default", trace_id: str = "") -> tuple:
-    """执行核 → 检测中台（输出侧溯源）。"""
-    ins = get_inspector()
+                  payload={"facts": dict(facts)})
+    if hooks is not None:
+        hooks.guard_sync(Stage.PRE_CHECK, ctx)
     if ins is None:
-        return True, []
+        warning("inspect_unavailable", error="inspector_not_configured")
+        return _check_failure(_CHECK_UNAVAILABLE)
     try:
-        return ins.validate_output(answer, hits)
-    except Exception as exc:
+        checker = getattr(ins, "check", None)
+        if callable(checker):
+            result = checker(facts, session_id=session_id, trace_id=trace_id)
+            if isinstance(result, CheckResult):
+                if hooks is not None:
+                    hooks.emit_sync(Stage.POST_CHECK, ctx)
+                return result
+        passed, violations = ins.inspect(facts)
+        result = CheckResult(passed=bool(passed),
+                             violations=tuple(violations or ()))
+    except _DETECTION_ERRORS as exc:
+        warning("inspect_failed", error=str(exc))
+        return _check_failure(_CHECK_UNAVAILABLE)
+    if hooks is not None:
+        hooks.emit_sync(Stage.POST_CHECK, ctx)
+    return result
+
+
+def inspect(facts: Mapping[str, object], *,
+            session_id: str = "default", trace_id: str = "",
+            inspector: Optional[InspectorPort] | object = None) -> tuple[bool, list[Violation]]:
+    """兼容入口：返回 (passed, violations)。"""
+    result = check(facts, session_id=session_id, trace_id=trace_id,
+                   inspector=inspector)
+    return result.passed, list(result.violations)
+
+
+def validate(answer: str, hits: Optional[Sequence[object]] = None, *,
+             session_id: str = "default", trace_id: str = "",
+             inspector: Optional[InspectorPort] | object = None) -> tuple[bool, list[Violation]]:
+    """执行核 → 检测中台（输出侧溯源）；检测异常时返回失败，不放行输出。"""
+    try:
+        ins = _current_inspector(inspector)
+    except _DETECTION_ERRORS as exc:
+        warning("validate_unavailable", error=str(exc))
+        return False, _output_failure(_OUTPUT_UNAVAILABLE)
+    if ins is None:
+        warning("validate_unavailable", error="inspector_not_configured")
+        return False, _output_failure(_OUTPUT_UNAVAILABLE)
+    try:
+        source_list = list(hits) if hits is not None else None
+        return ins.validate_output(answer, source_list)
+    except _DETECTION_ERRORS as exc:
         warning("validate_output_failed", error=str(exc))
-        return True, []
+        return False, _output_failure(_OUTPUT_UNAVAILABLE)
 
 
-def missing_required(facts: Dict[str, Any],
-                     required: Optional[List[str]] = None) -> List[str]:
-    ins = get_inspector()
+def missing_required(facts: Mapping[str, object],
+                     required: Optional[Sequence[str]] = None, *,
+                     inspector: Optional[InspectorPort] | object = None) -> list[str]:
+    ins = _current_inspector(inspector)
     if ins is None:
         return []
     try:
-        return list(ins.missing_required(facts, required))
-    except Exception as exc:
+        req = list(required) if required is not None else None
+        return list(ins.missing_required(facts, req))
+    except (AttributeError, KeyError, TypeError, ValueError, OSError) as exc:
         warning("missing_required_failed", error=str(exc))
         return []
 
 
-def ask_for(missing: List[str], limit: int = 1) -> str:
-    ins = get_inspector()
+def ask_for(missing: Sequence[str], limit: int = 1, *,
+            inspector: Optional[InspectorPort] | object = None) -> str:
+    ins = _current_inspector(inspector)
     if ins is None:
         return ""
     try:
-        return str(ins.ask_for(missing, limit))
-    except Exception as exc:
+        return str(ins.ask_for(list(missing), limit))
+    except (AttributeError, KeyError, TypeError, ValueError, OSError) as exc:
         warning("ask_for_failed", error=str(exc))
         return ""
 
 
-def explain(violations: Sequence[Violation]) -> str:
-    ins = get_inspector()
+def explain(violations: Sequence[Violation], *,
+            inspector: Optional[InspectorPort] | object = None) -> str:
+    ins = _current_inspector(inspector)
     if ins is None:
         return ""
     try:
         return str(ins.explain(list(violations)))
-    except Exception as exc:
+    except (AttributeError, KeyError, TypeError, ValueError, OSError) as exc:
         warning("explain_failed", error=str(exc))
         return ""
 
@@ -166,43 +261,39 @@ def explain(violations: Sequence[Violation]) -> str:
 # ---------------------------------------------------------------- 会话库（数据中台·会话库）
 
 
-def slots_get(sid: str) -> Dict[str, Any]:
-    s = get_session()
-    if s is None:
+def slots_get(sid: str) -> MutableMapping[str, object]:
+    session = get_session()
+    if session is None:
         return {}
     try:
-        return dict(s.get(sid) or {}).get("kept_slots") or {}
-    except Exception as exc:
+        return dict(session.get(sid) or {}).get("kept_slots") or {}
+    except (AttributeError, KeyError, TypeError, OSError) as exc:
         warning("slots_get_failed", error=str(exc))
         return {}
 
 
-def slots_merge(sid: str, new: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """槽位累积唯一入口：合并进 kept_slots 并返回最新值。
-
-    会话仓储的 save 是「合并」语义（见 SessionPort），
-    所以这里不需要读-改-写，避免多进程/多引用下的覆盖丢更新。
-    """
-    s = get_session()
+def slots_merge(sid: str, new: Optional[Mapping[str, object]]) -> MutableMapping[str, object]:
+    """槽位累积唯一入口：合并进 kept_slots 并返回最新值。"""
+    session = get_session()
     clean = {k: str(v).strip() for k, v in (new or {}).items()
              if k and v not in (None, "") and str(v).strip()}
-    if s is None:
+    if session is None:
         return clean
     try:
-        s.save(sid, {"kept_slots": clean})
-        return dict(s.get(sid) or {}).get("kept_slots") or clean
-    except Exception as exc:
+        session.save(sid, {"kept_slots": clean})
+        return dict(session.get(sid) or {}).get("kept_slots") or clean
+    except (AttributeError, KeyError, TypeError, OSError) as exc:
         warning("slots_merge_failed", error=str(exc))
         return clean
 
 
 def slots_reset(sid: str) -> None:
-    s = get_session()
-    if s is None:
+    session = get_session()
+    if session is None:
         return
     try:
-        s.reset(sid)
-    except Exception as exc:
+        session.reset(sid)
+    except (AttributeError, OSError) as exc:
         warning("slots_reset_failed", error=str(exc))
 
 
@@ -210,6 +301,11 @@ def _resolve_data():
     """每次经注册表解析：测试/换实现后即刻生效（解耦切换点）。"""
     return get_data()
 
-__all__ = ["retrieve", "ensure_data", "data_backend", "to_hits",
-           "inspect", "validate", "missing_required", "ask_for", "explain",
-           "slots_get", "slots_merge", "slots_reset"]
+
+__all__ = [
+    "HookCtx", "Stage",
+    "retrieve", "ensure_data", "data_backend", "capability_report", "data_stage",
+    "to_hits", "emit_hook", "check", "inspect", "validate",
+    "missing_required", "ask_for", "explain",
+    "slots_get", "slots_merge", "slots_reset",
+]
